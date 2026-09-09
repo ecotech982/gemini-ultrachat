@@ -1,0 +1,11 @@
+{
+  "name": "Gemini Ultra Chat",
+  "description": "A sophisticated AI chatbot featuring advanced reasoning, web search, study assistance, and deep research modes powered by the latest Gemini models.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
