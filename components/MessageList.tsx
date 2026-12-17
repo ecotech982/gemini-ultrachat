@@ -8,6 +8,8 @@ import {
 import { exportMessageToDocx, formatMessageForCopy } from '../services/exportDocx';
 import { BrandLogo } from './BrandLogo';
 
+import { PROVIDERS } from '../services/providers';
+
 interface MessageListProps {
   messages: Message[];
   isLoading: boolean;
@@ -17,6 +19,8 @@ interface MessageListProps {
   onOpenApiKeyModal?: () => void;
   hasApiKey?: boolean;
   apiKeySource?: 'local' | 'env' | 'none';
+  activeProviderName?: string;
+  activeModelName?: string;
 }
 
 const ModeBadge: React.FC<{ mode: ChatMode }> = ({ mode }) => {
@@ -48,7 +52,9 @@ export const MessageList: React.FC<MessageListProps> = ({
   onQuickAction,
   onOpenApiKeyModal,
   hasApiKey,
-  apiKeySource
+  apiKeySource,
+  activeProviderName = 'Google Gemini',
+  activeModelName = 'gemini-2.5-flash'
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedWithRefsId, setCopiedWithRefsId] = useState<string | null>(null);
@@ -174,6 +180,24 @@ export const MessageList: React.FC<MessageListProps> = ({
             );
           }
 
+          // Format inline bold (**text**) and inline code (`code`) safely
+          const renderInlineText = (text: string) => {
+            const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+            return tokens.map((tok, tIdx) => {
+              if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+                return <strong key={tIdx} className="font-semibold text-white">{tok.slice(2, -2)}</strong>;
+              }
+              if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+                return (
+                  <code key={tIdx} className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-100 font-mono text-xs">
+                    {tok.slice(1, -1)}
+                  </code>
+                );
+              }
+              return <React.Fragment key={tIdx}>{tok}</React.Fragment>;
+            });
+          };
+
           // Format paragraphs, bullet lists, and bold headings
           const paragraphs = part.content.split('\n\n');
           return (
@@ -183,7 +207,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                 if (!trimmed) return null;
 
                 // Bullet lists
-                if (trimmed.includes('\n- ') || trimmed.startsWith('- ') || trimmed.startsWith('• ')) {
+                if (trimmed.includes('\n- ') || trimmed.startsWith('- ') || trimmed.startsWith('• ') || trimmed.startsWith('* ')) {
                   const items = trimmed.split('\n').filter(line => line.trim());
                   return (
                     <ul key={pIdx} className="space-y-1.5 my-2">
@@ -192,7 +216,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                         return (
                           <li key={iIdx} className="flex items-start gap-2.5 text-zinc-300 text-sm leading-relaxed">
                             <span className="w-1.5 h-1.5 rounded-full bg-white shrink-0 mt-2"></span>
-                            <span>{cleanItem}</span>
+                            <span>{renderInlineText(cleanItem)}</span>
                           </li>
                         );
                       })}
@@ -207,28 +231,28 @@ export const MessageList: React.FC<MessageListProps> = ({
                     <ol key={pIdx} className="space-y-1.5 my-2">
                       {items.map((item, iIdx) => (
                         <li key={iIdx} className="flex items-start gap-2.5 text-zinc-300 text-sm leading-relaxed">
-                          <span className="font-mono text-xs font-semibold text-zinc-400 shrink-0 mt-0.5">
+                          <span className="font-mono text-xs font-semibold text-zinc-400 shrink-0 mt-0.5 tabular-nums">
                             {iIdx + 1}.
                           </span>
-                          <span>{item.replace(/^\d+[\.\)]\s+/, '')}</span>
+                          <span>{renderInlineText(item.replace(/^\d+[\.\)]\s+/, ''))}</span>
                         </li>
                       ))}
                     </ol>
                   );
                 }
 
-                // Check for heading-like text (e.g. ### or ends with :)
-                if (trimmed.startsWith('### ') || (trimmed.endsWith(':') && trimmed.length < 80)) {
+                // Check for heading-like text (e.g. ### or ## or ends with :)
+                if (/^#{1,4}\s+/.test(trimmed) || (trimmed.endsWith(':') && trimmed.length < 80)) {
                   return (
                     <h4 key={pIdx} className="text-white font-semibold text-sm tracking-tight pt-1">
-                      {trimmed.replace(/^###\s+/, '')}
+                      {renderInlineText(trimmed.replace(/^#{1,4}\s+/, ''))}
                     </h4>
                   );
                 }
 
                 return (
                   <p key={pIdx} className="text-zinc-300 text-sm leading-relaxed">
-                    {trimmed}
+                    {renderInlineText(trimmed)}
                   </p>
                 );
               })}
@@ -249,21 +273,16 @@ export const MessageList: React.FC<MessageListProps> = ({
             <BrandLogo size="lg" showText={false} />
           </div>
 
-          <div className="inline-flex items-center gap-2 px-3 py-1 bg-zinc-900 border border-zinc-800 rounded-full text-zinc-300 text-[10px] font-mono uppercase tracking-widest mb-4">
-            <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse"></span>
-            <span>Architecture Engine Operational</span>
-          </div>
-
           <h1 className="text-3xl md:text-5xl font-extrabold text-white tracking-tight font-sans">
             GEMINI <span className="font-light text-zinc-400">ULTRA</span>
           </h1>
 
           <p className="text-zinc-400 text-sm md:text-base max-w-xl mx-auto mt-3 leading-relaxed">
-            Ruang kerja kecerdasan terstruktur dengan penalaran logis, pencarian web tervalidasi, dan ekspor dokumen Word profesional.
+            Ruang kerja kecerdasan multi-provider dengan penalaran logis, pencarian web, dan ekspor dokumen Word profesional.
           </p>
         </div>
 
-        {/* Local Gemini API Key Configuration Banner */}
+        {/* Multi-Provider & Custom API Configuration Banner */}
         {!hasApiKey ? (
           <div className="w-full mb-8 p-4 rounded-2xl bg-zinc-900/90 border border-zinc-700/90 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-xl">
             <div className="flex items-center gap-3.5">
@@ -271,40 +290,46 @@ export const MessageList: React.FC<MessageListProps> = ({
                 <Key size={18} />
               </div>
               <div>
-                <div className="flex items-center gap-2">
-                  <h4 className="text-sm font-semibold text-white">Gunakan Kunci API Google Gemini Lokal</h4>
-                  <span className="px-2 py-0.5 rounded-md bg-amber-950/60 border border-amber-800 text-amber-300 text-[10px] font-mono uppercase">
-                    Perlu Kunci
-                  </span>
-                </div>
+                <h4 className="text-sm font-semibold text-white">
+                  Atur Provider & Custom API ({activeProviderName})
+                </h4>
                 <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                  Masukkan Google Gemini API Key Anda secara lokal di browser untuk mulai melakukan tanya-jawab dan riset secara instan.
+                  Mendukung OpenRouter, Sumopod, NaraRouter, Maia Router, Google Gemini, dan Custom Proxy dengan Base URL, Model AI Chat, dan API Key Anda sendiri.
                 </p>
               </div>
             </div>
 
             <button
               onClick={onOpenApiKeyModal}
-              className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold shrink-0 transition-all shadow-sm active:scale-95 flex items-center justify-center gap-2"
+              className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold shrink-0 transition-all shadow-sm active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap"
             >
               <Key size={14} />
-              <span>Atur Kunci API</span>
+              <span>Buka Settings API</span>
             </button>
           </div>
-        ) : apiKeySource === 'local' ? (
-          <div className="w-full mb-6 py-2 px-4 rounded-xl bg-zinc-900/40 border border-zinc-800/80 flex items-center justify-between text-xs text-zinc-400">
-            <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-              <span className="text-zinc-300">Kunci API Gemini lokal aktif di browser Anda.</span>
+        ) : (
+          <div className="w-full mb-6 py-2.5 px-4 rounded-xl bg-zinc-900/50 border border-zinc-800/80 flex items-center justify-between gap-3 text-xs text-zinc-400">
+            <div className="flex items-center gap-2 min-w-0 truncate">
+              <span className="text-emerald-400 font-medium shrink-0">Aktif</span>
+              <span className="text-zinc-600">·</span>
+              <span className="text-zinc-200 font-medium truncate">{activeProviderName}</span>
+              <span className="text-zinc-600">·</span>
+              <span className="font-mono text-zinc-300 truncate">{activeModelName}</span>
+              {apiKeySource === 'env' && (
+                <>
+                  <span className="text-zinc-600">·</span>
+                  <span className="text-zinc-400 shrink-0">Env</span>
+                </>
+              )}
             </div>
             <button
               onClick={onOpenApiKeyModal}
-              className="text-zinc-400 hover:text-white underline decoration-dotted transition-colors"
+              className="text-zinc-300 hover:text-white underline decoration-dotted transition-colors whitespace-nowrap shrink-0"
             >
-              Kelola Kunci
+              Ganti Provider / Model
             </button>
           </div>
-        ) : null}
+        )}
 
         {/* Feature Grid in Monochrome */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 w-full mb-10">
@@ -410,12 +435,17 @@ export const MessageList: React.FC<MessageListProps> = ({
             <div className={`flex flex-col gap-2 max-w-[88%] ${isUser ? 'items-end' : 'items-start'} min-w-0`}>
               {/* AI Header Strip */}
               {!isUser && (
-                <div className="flex items-center justify-between w-full mb-0.5 px-1">
-                  <div className="flex items-center gap-2">
+                <div className="flex items-center justify-between w-full mb-0.5 px-1 gap-2">
+                  <div className="flex items-center gap-2 min-w-0 text-[11px] text-zinc-400">
                     <ModeBadge mode={msg.mode} />
-                    <span className="font-mono text-[10px] text-zinc-400">
+                    <span className="font-mono text-[10px] tabular-nums shrink-0">
                       {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
+                    {msg.providerId && (
+                      <span className="hidden sm:inline font-mono text-[10px] text-zinc-500 truncate">
+                        · {PROVIDERS[msg.providerId]?.shortName || msg.providerId}{msg.modelUsed ? ` · ${msg.modelUsed}` : ''}
+                      </span>
+                    )}
                   </div>
 
                   {/* Header Action Tools */}
@@ -495,18 +525,26 @@ export const MessageList: React.FC<MessageListProps> = ({
                   <>
                     {renderFormattedContent(msg.content, msg.id)}
 
-                    {(msg.content.includes("Kunci API") || msg.content.includes("API key") || msg.content.includes("API Key")) && onOpenApiKeyModal && (
+                    {(msg.content.includes("Kunci API") ||
+                      msg.content.includes("API key") ||
+                      msg.content.includes("API Key") ||
+                      msg.content.includes("Base URL") ||
+                      msg.content.includes("Pengaturan API") ||
+                      msg.content.includes("(401)") ||
+                      msg.content.includes("(403)") ||
+                      msg.content.includes("(404)")) &&
+                      onOpenApiKeyModal && (
                       <div className="mt-3.5 pt-3 border-t border-zinc-800/80 flex items-center justify-between gap-3">
                         <span className="text-[11px] text-zinc-400">
-                          Perlu mengatur atau memperbarui Kunci API Gemini?
+                          Perlu menyesuaikan Base URL, Model AI, atau API Key?
                         </span>
                         <button
                           type="button"
                           onClick={onOpenApiKeyModal}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition-all shadow-sm active:scale-95 shrink-0"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition-all shadow-sm active:scale-95 shrink-0 whitespace-nowrap"
                         >
                           <Key size={13} strokeWidth={2.5} />
-                          <span>Atur Kunci API Lokal</span>
+                          <span>Buka Settings API</span>
                         </button>
                       </div>
                     )}

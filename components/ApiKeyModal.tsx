@@ -1,16 +1,19 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  Key, Eye, EyeOff, Check, X, ShieldCheck, 
-  ExternalLink, AlertCircle, RefreshCw, Trash2, Sparkles, CheckCircle2 
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Key, Eye, EyeOff, Check, X, ShieldCheck, Globe, Cpu,
+  ExternalLink, AlertCircle, RefreshCw, Trash2, CheckCircle2,
+  SlidersHorizontal, RotateCcw, ListFilter, Zap
 } from 'lucide-react';
-import { 
-  getLocalApiKey, 
-  setLocalApiKey, 
-  removeLocalApiKey, 
-  getApiKeySource, 
-  getEnvApiKey, 
-  maskApiKey, 
-  testApiKey 
+import { ApiSettings, ProviderConfig, ProviderId } from '../types';
+import { PROVIDERS, PROVIDER_ORDER, createDefaultProviderConfig } from '../services/providers';
+import {
+  getApiSettings,
+  saveApiSettings,
+  resetProviderConfig,
+  getEnvApiKey,
+  maskApiKey,
+  testProviderConnection,
+  fetchAvailableModels,
 } from '../services/apiKeyStorage';
 
 interface ApiKeyModalProps {
@@ -20,175 +23,506 @@ interface ApiKeyModalProps {
 }
 
 export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, onKeySaved }) => {
-  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [settings, setSettings] = useState<ApiSettings>(() => getApiSettings());
+  const [selectedProvider, setSelectedProvider] = useState<ProviderId>('google_gemini');
   const [showKey, setShowKey] = useState(false);
+
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string; model?: string } | null>(null);
+
+  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [modelSearch, setModelSearch] = useState('');
+  const [showModelDropdown, setShowModelDropdown] = useState(false);
+
   const [saveSuccess, setSaveSuccess] = useState(false);
-  const [currentLocalKey, setCurrentLocalKey] = useState<string | null>(null);
-  const [source, setSource] = useState<'local' | 'env' | 'none'>('none');
 
   useEffect(() => {
     if (isOpen) {
-      const localKey = getLocalApiKey();
-      setCurrentLocalKey(localKey);
-      setApiKeyInput(localKey || '');
-      setSource(getApiKeySource());
+      const loaded = getApiSettings();
+      setSettings(loaded);
+      setSelectedProvider(loaded.activeProvider);
       setTestResult(null);
       setSaveSuccess(false);
+      setFetchedModels([]);
+      setModelSearch('');
+      setShowModelDropdown(false);
     }
   }, [isOpen]);
 
+  const currentMeta = PROVIDERS[selectedProvider];
+  const currentConfig: ProviderConfig = settings.providers[selectedProvider] || createDefaultProviderConfig(selectedProvider);
+  const envFallbackAvailable = selectedProvider === 'google_gemini' && Boolean(getEnvApiKey());
+
+  const combinedModelOptions = useMemo(() => {
+    const set = new Set<string>([
+      ...(fetchedModels || []),
+      ...currentMeta.suggestedModels,
+    ]);
+    const list = Array.from(set).filter(Boolean);
+    const q = modelSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((m) => m.toLowerCase().includes(q));
+  }, [fetchedModels, currentMeta.suggestedModels, modelSearch]);
+
   if (!isOpen) return null;
 
-  const handleSave = () => {
-    const trimmed = apiKeyInput.trim();
-    if (!trimmed) {
-      setTestResult({
-        success: false,
-        message: 'Kunci API tidak boleh kosong. Masukkan kunci Anda atau klik Hapus.'
-      });
-      return;
-    }
-
-    setLocalApiKey(trimmed);
-    setCurrentLocalKey(trimmed);
-    setSource('local');
-    setSaveSuccess(true);
+  const updateCurrentField = (field: keyof ProviderConfig, value: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      providers: {
+        ...prev.providers,
+        [selectedProvider]: {
+          ...prev.providers[selectedProvider],
+          [field]: value,
+        },
+      },
+    }));
     setTestResult(null);
-    if (onKeySaved) onKeySaved(trimmed);
-
-    setTimeout(() => {
-      setSaveSuccess(false);
-      onClose();
-    }, 1200);
+    setSaveSuccess(false);
   };
 
-  const handleRemove = () => {
-    removeLocalApiKey();
-    setCurrentLocalKey(null);
-    setApiKeyInput('');
-    setSource(getApiKeySource());
+  const handleSelectProviderTab = (pid: ProviderId) => {
+    setSelectedProvider(pid);
+    setTestResult(null);
+    setSaveSuccess(false);
+    setFetchedModels([]);
+    setModelSearch('');
+    setShowModelDropdown(false);
+  };
+
+  const handleResetDefaults = () => {
+    const defaults = createDefaultProviderConfig(selectedProvider);
+    setSettings((prev) => ({
+      ...prev,
+      providers: {
+        ...prev.providers,
+        [selectedProvider]: {
+          ...defaults,
+          apiKey: prev.providers[selectedProvider]?.apiKey || '',
+        },
+      },
+    }));
+    setTestResult(null);
+  };
+
+  const handleClearProvider = () => {
+    const next = resetProviderConfig(selectedProvider);
+    setSettings(next);
     setTestResult({
       success: true,
-      message: 'Kunci API lokal berhasil dihapus dari browser.'
+      message: `Konfigurasi ${currentMeta.name} berhasil direset.`,
     });
   };
 
-  const handleTest = async () => {
-    const keyToTest = apiKeyInput.trim() || currentLocalKey || '';
-    if (!keyToTest) {
+  const handleFetchModels = async () => {
+    setIsLoadingModels(true);
+    setTestResult(null);
+    try {
+      const res = await fetchAvailableModels(selectedProvider, currentConfig);
+      if (res.success && res.models.length > 0) {
+        setFetchedModels(res.models);
+        setShowModelDropdown(true);
+        setTestResult({
+          success: true,
+          message: `Berhasil memuat ${res.models.length} model dari ${currentMeta.name}. Pilih salah satu atau ketik manual.`,
+        });
+      } else {
+        setTestResult({
+          success: false,
+          message: res.message || `Tidak ada daftar model yang dikembalikan oleh ${currentMeta.name}. Anda tetap dapat mengetik nama model secara manual.`,
+        });
+      }
+    } catch (err: any) {
       setTestResult({
         success: false,
-        message: 'Masukkan kunci API terlebih dahulu untuk mengujinya.'
+        message: err?.message || 'Gagal memuat daftar model.',
       });
-      return;
+    } finally {
+      setIsLoadingModels(false);
     }
+  };
 
+  const handleTest = async () => {
     setIsTesting(true);
     setTestResult(null);
-
     try {
-      const res = await testApiKey(keyToTest);
+      const res = await testProviderConnection(selectedProvider, currentConfig);
       setTestResult(res);
     } catch (err: any) {
       setTestResult({
         success: false,
-        message: err?.message || 'Gagal terhubung dengan server Google Gemini.'
+        message: err?.message || `Gagal terhubung dengan ${currentMeta.name}.`,
       });
     } finally {
       setIsTesting(false);
     }
   };
 
-  const handlePaste = async () => {
+  const handleSave = () => {
+    const trimmedBase = currentConfig.baseUrl.trim() || currentMeta.defaultBaseUrl;
+    const trimmedModel = currentConfig.model.trim() || currentMeta.defaultModel;
+    const trimmedKey = currentConfig.apiKey.trim();
+
+    if (!trimmedBase) {
+      setTestResult({
+        success: false,
+        message: `Base URL untuk ${currentMeta.name} wajib diisi.`,
+      });
+      return;
+    }
+
+    if (!trimmedModel) {
+      setTestResult({
+        success: false,
+        message: `Model AI Chat untuk ${currentMeta.name} wajib diisi.`,
+      });
+      return;
+    }
+
+    if (selectedProvider !== 'custom_proxy' && !trimmedKey && !envFallbackAvailable) {
+      setTestResult({
+        success: false,
+        message: `API Key untuk ${currentMeta.name} wajib diisi.`,
+      });
+      return;
+    }
+
+    const updatedSettings: ApiSettings = {
+      activeProvider: selectedProvider,
+      providers: {
+        ...settings.providers,
+        [selectedProvider]: {
+          baseUrl: trimmedBase,
+          model: trimmedModel,
+          apiKey: trimmedKey,
+        },
+      },
+    };
+
+    saveApiSettings(updatedSettings);
+    setSettings(updatedSettings);
+    setSaveSuccess(true);
+    setTestResult(null);
+    if (onKeySaved) onKeySaved(trimmedKey);
+
+    setTimeout(() => {
+      setSaveSuccess(false);
+      onClose();
+    }, 900);
+  };
+
+  const handlePasteKey = async () => {
     try {
       const text = await navigator.clipboard.readText();
       if (text) {
-        setApiKeyInput(text.trim());
+        updateCurrentField('apiKey', text.trim());
       }
     } catch (e) {
       console.warn('Clipboard read failed:', e);
     }
   };
 
+  const isProviderReady = (pid: ProviderId) => {
+    const cfg = settings.providers[pid];
+    if (!cfg) return false;
+    if (pid === 'custom_proxy') {
+      return Boolean(cfg.baseUrl.trim() && cfg.model.trim());
+    }
+    if (pid === 'google_gemini') {
+      return Boolean(cfg.apiKey.trim() || getEnvApiKey());
+    }
+    return Boolean(cfg.baseUrl.trim() && cfg.model.trim() && cfg.apiKey.trim());
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
-      <div 
-        className="w-full max-w-lg bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] text-zinc-100 animate-in zoom-in-95 duration-200"
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-2xl bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh] text-zinc-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-6 py-5 border-b border-zinc-800/80 flex items-center justify-between bg-zinc-900/50">
+        <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-900/60 shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-white text-black flex items-center justify-center font-bold shadow-sm shrink-0">
-              <Key size={18} />
+            <div className="w-9 h-9 rounded-xl bg-white text-black flex items-center justify-center shrink-0">
+              <SlidersHorizontal size={17} />
             </div>
             <div>
               <h3 className="text-base font-semibold text-white tracking-tight">
-                Pengaturan Kunci API Gemini Lokal
+                Pengaturan Provider & Custom API
               </h3>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Gunakan API key Google Gemini Anda langsung di browser
+                Atur Base URL, Model AI Chat, dan API Key untuk 6 provider AI
               </p>
             </div>
           </div>
 
           <button
+            type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors"
+            className="p-2 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors"
             title="Tutup"
           >
             <X size={18} />
           </button>
         </div>
 
-        {/* Content */}
-        <div className="p-6 overflow-y-auto space-y-5">
-          {/* Current Status Pill */}
-          <div className="flex items-center justify-between p-3.5 rounded-xl bg-zinc-900/70 border border-zinc-800 text-xs">
-            <div className="flex items-center gap-2.5">
-              <div className={`w-2.5 h-2.5 rounded-full ${
-                source === 'local' 
-                  ? 'bg-emerald-400 animate-pulse' 
-                  : source === 'env' 
-                    ? 'bg-amber-400' 
-                    : 'bg-zinc-500'
-              }`} />
-              <div>
-                <div className="font-medium text-zinc-200">
-                  {source === 'local' && 'Kunci Lokal Aktif (localStorage)'}
-                  {source === 'env' && 'Menggunakan Kunci Server Environment'}
-                  {source === 'none' && 'Kunci API Belum Dikonfigurasi'}
-                </div>
-                <div className="text-[11px] font-mono text-zinc-400 mt-0.5">
-                  {currentLocalKey ? maskApiKey(currentLocalKey) : 'Tidak ada kunci lokal tersimpan'}
-                </div>
-              </div>
-            </div>
-
-            {currentLocalKey && (
-              <button
-                type="button"
-                onClick={handleRemove}
-                title="Hapus Kunci Lokal"
-                className="flex items-center gap-1.5 px-2.5 py-1 text-xs text-red-400 hover:text-red-300 hover:bg-red-950/40 border border-red-900/50 rounded-lg transition-colors"
-              >
-                <Trash2 size={12} />
-                <span>Hapus</span>
-              </button>
-            )}
-          </div>
-
-          {/* API Key Input Field */}
+        {/* Scrollable Content */}
+        <div className="p-6 overflow-y-auto space-y-5 custom-scrollbar">
+          {/* 6 Provider Selector Grid */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <label className="text-xs font-semibold text-zinc-300 tracking-wide uppercase font-mono">
-                Google Gemini API Key
+              <span className="text-xs font-medium text-zinc-300">
+                Pilih Provider AI
+              </span>
+              <span className="text-[11px] font-mono text-zinc-400">
+                Aktif saat ini: {PROVIDERS[settings.activeProvider].name}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {PROVIDER_ORDER.map((pid) => {
+                const meta = PROVIDERS[pid];
+                const isSelected = selectedProvider === pid;
+                const isActiveInApp = settings.activeProvider === pid;
+                const ready = isProviderReady(pid);
+
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    onClick={() => handleSelectProviderTab(pid)}
+                    className={`flex flex-col items-start justify-between p-3 rounded-xl border text-left transition-all ${
+                      isSelected
+                        ? 'bg-zinc-900 border-white text-white shadow-sm'
+                        : 'bg-zinc-900/40 border-zinc-800 text-zinc-300 hover:bg-zinc-900/80 hover:border-zinc-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between w-full gap-2">
+                      <span className="text-xs font-semibold truncate">{meta.name}</span>
+                      {ready && (
+                        <CheckCircle2
+                          size={13}
+                          className={isSelected ? 'text-emerald-400 shrink-0' : 'text-emerald-500/80 shrink-0'}
+                        />
+                      )}
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-1.5 text-[10px] font-mono text-zinc-400 truncate w-full">
+                      <span>{isActiveInApp ? 'Provider Aktif' : ready ? 'Terkonfigurasi' : 'Belum Diatur'}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Selected Provider Overview Strip */}
+          <div className="flex items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-zinc-900/60 border border-zinc-800/90 text-xs">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-zinc-200 font-medium">
+                <span>{currentMeta.name}</span>
+                <span className="text-zinc-600">·</span>
+                <span className="text-[11px] font-mono text-zinc-400">
+                  {currentConfig.apiKey
+                    ? `Key: ${maskApiKey(currentConfig.apiKey)}`
+                    : envFallbackAvailable
+                      ? 'Menggunakan Kunci Environment'
+                      : selectedProvider === 'custom_proxy'
+                        ? 'API Key Opsional'
+                        : 'Belum ada API Key'}
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 mt-0.5 truncate">
+                {currentMeta.description}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleResetDefaults}
+                title="Kembalikan Base URL & Model ke preset default"
+                className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] text-zinc-300 hover:text-white hover:bg-zinc-800 border border-zinc-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <RotateCcw size={12} />
+                <span>Default</span>
+              </button>
+              {(currentConfig.apiKey || selectedProvider === 'custom_proxy') && (
+                <button
+                  type="button"
+                  onClick={handleClearProvider}
+                  title="Hapus konfigurasi tersimpan untuk provider ini"
+                  className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] text-red-400 hover:text-red-300 hover:bg-red-950/40 border border-red-900/40 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Trash2 size={12} />
+                  <span>Reset</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Field 1: Base URL */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+                <Globe size={13} className="text-zinc-400" />
+                <span>Base URL</span>
+              </label>
+              {currentMeta.defaultBaseUrl && (
+                <button
+                  type="button"
+                  onClick={() => updateCurrentField('baseUrl', currentMeta.defaultBaseUrl)}
+                  className="text-[11px] font-mono text-zinc-400 hover:text-white transition-colors"
+                >
+                  Preset: {currentMeta.defaultBaseUrl}
+                </button>
+              )}
+            </div>
+
+            <input
+              type="url"
+              value={currentConfig.baseUrl}
+              onChange={(e) => updateCurrentField('baseUrl', e.target.value)}
+              placeholder={currentMeta.baseUrlPlaceholder}
+              className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 transition-colors"
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <p className="text-[11px] text-zinc-400">
+              {selectedProvider === 'google_gemini'
+                ? 'Biarkan default untuk SDK Google Gemini resmi, atau masukkan endpoint proxy OpenAI-compatible (/v1).'
+                : 'Endpoint kompatibel OpenAI (contoh: https://domain.com/v1). Akhiran /chat/completions otomatis ditangani.'}
+            </p>
+          </div>
+
+          {/* Field 2: Model AI Chat */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+                <Cpu size={13} className="text-zinc-400" />
+                <span>Model AI Chat</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={handleFetchModels}
+                disabled={isLoadingModels}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] font-medium text-zinc-300 hover:text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                {isLoadingModels ? (
+                  <>
+                    <RefreshCw size={11} className="animate-spin" />
+                    <span>Memuat Model...</span>
+                  </>
+                ) : (
+                  <>
+                    <ListFilter size={11} />
+                    <span>Muat Daftar Model</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="relative">
+              <input
+                type="text"
+                value={currentConfig.model}
+                onChange={(e) => {
+                  updateCurrentField('model', e.target.value);
+                  setModelSearch('');
+                }}
+                onFocus={() => {
+                  if (fetchedModels.length > 0) setShowModelDropdown(true);
+                }}
+                placeholder={currentMeta.modelPlaceholder}
+                className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 transition-colors"
+                autoComplete="off"
+                spellCheck={false}
+              />
+
+              {showModelDropdown && fetchedModels.length > 0 && (
+                <div className="mt-1.5 bg-zinc-900 border border-zinc-700 rounded-xl overflow-hidden shadow-xl">
+                  <div className="p-2 border-b border-zinc-800 flex items-center justify-between gap-2">
+                    <input
+                      type="text"
+                      value={modelSearch}
+                      onChange={(e) => setModelSearch(e.target.value)}
+                      placeholder="Filter nama model..."
+                      className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-zinc-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowModelDropdown(false)}
+                      className="p-1 text-zinc-400 hover:text-white"
+                      title="Tutup daftar model"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <div className="max-h-40 overflow-y-auto custom-scrollbar divide-y divide-zinc-800/60">
+                    {combinedModelOptions.length === 0 ? (
+                      <div className="px-3 py-2 text-xs text-zinc-400">Tidak ada model yang cocok.</div>
+                    ) : (
+                      combinedModelOptions.map((modelId) => (
+                        <button
+                          key={modelId}
+                          type="button"
+                          onClick={() => {
+                            updateCurrentField('model', modelId);
+                            setShowModelDropdown(false);
+                          }}
+                          className={`w-full px-3 py-2 text-left text-xs font-mono flex items-center justify-between hover:bg-zinc-800 transition-colors ${
+                            currentConfig.model === modelId ? 'text-white bg-zinc-800/80' : 'text-zinc-300'
+                          }`}
+                        >
+                          <span className="truncate">{modelId}</span>
+                          {currentConfig.model === modelId && <Check size={12} className="text-emerald-400 shrink-0" />}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Quick Suggested Models */}
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <span className="text-[11px] text-zinc-400 mr-1">Rekomendasi:</span>
+              {currentMeta.suggestedModels.map((modelPreset) => {
+                const isCurrent = currentConfig.model === modelPreset;
+                return (
+                  <button
+                    key={modelPreset}
+                    type="button"
+                    onClick={() => updateCurrentField('model', modelPreset)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-mono border transition-colors whitespace-nowrap shrink-0 ${
+                      isCurrent
+                        ? 'bg-white text-black border-white font-semibold'
+                        : 'bg-zinc-900 text-zinc-300 border-zinc-800 hover:border-zinc-600 hover:text-white'
+                    }`}
+                  >
+                    {modelPreset}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Field 3: API Key */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+                <Key size={13} className="text-zinc-400" />
+                <span>
+                  API Key {selectedProvider === 'custom_proxy' && <span className="text-zinc-400 font-normal">(opsional jika proxy tanpa auth)</span>}
+                </span>
               </label>
               <button
                 type="button"
-                onClick={handlePaste}
+                onClick={handlePasteKey}
                 className="text-[11px] text-zinc-400 hover:text-white underline decoration-dotted transition-colors"
               >
                 Tempel dari Clipboard
@@ -198,128 +532,115 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, onKey
             <div className="relative flex items-center">
               <input
                 type={showKey ? 'text' : 'password'}
-                value={apiKeyInput}
-                onChange={(e) => {
-                  setApiKeyInput(e.target.value);
-                  setTestResult(null);
-                }}
-                placeholder="AIzaSy..."
-                className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-3 pr-20 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 focus:ring-1 focus:ring-zinc-500 transition-colors"
+                value={currentConfig.apiKey}
+                onChange={(e) => updateCurrentField('apiKey', e.target.value)}
+                placeholder={currentMeta.apiKeyPlaceholder}
+                className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 pr-12 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 transition-colors"
                 autoComplete="off"
                 spellCheck={false}
               />
 
-              <div className="absolute right-2 flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setShowKey(!showKey)}
-                  title={showKey ? "Sembunyikan karakter" : "Tampilkan karakter"}
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors"
-                >
-                  {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setShowKey(!showKey)}
+                title={showKey ? 'Sembunyikan API Key' : 'Tampilkan API Key'}
+                className="absolute right-2 p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors"
+              >
+                {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
+              </button>
             </div>
-            <p className="text-[11px] text-zinc-400">
-              Format kunci biasanya diawali dengan huruf <span className="font-mono text-zinc-300">AIzaSy...</span>
-            </p>
           </div>
 
-          {/* Test Status Banner */}
+          {/* Test / Validation Feedback Banner */}
           {testResult && (
-            <div className={`p-3.5 rounded-xl border flex items-start gap-3 text-xs leading-relaxed ${
-              testResult.success 
-                ? 'bg-emerald-950/40 border-emerald-800/80 text-emerald-200' 
-                : 'bg-red-950/40 border-red-800/80 text-red-200'
-            }`}>
+            <div
+              className={`p-3.5 rounded-xl border flex items-start gap-3 text-xs leading-relaxed ${
+                testResult.success
+                  ? 'bg-emerald-950/40 border-emerald-800/80 text-emerald-200'
+                  : 'bg-red-950/40 border-red-800/80 text-red-200'
+              }`}
+            >
               {testResult.success ? (
                 <CheckCircle2 size={16} className="text-emerald-400 shrink-0 mt-0.5" />
               ) : (
                 <AlertCircle size={16} className="text-red-400 shrink-0 mt-0.5" />
               )}
-              <div>
-                <p className="font-medium">{testResult.message}</p>
+              <div className="min-w-0">
+                <p className="font-medium break-words">{testResult.message}</p>
                 {testResult.model && (
-                  <p className="font-mono text-[10px] text-emerald-400 mt-1">
-                    Model terhubung: {testResult.model}
+                  <p className="font-mono text-[11px] text-emerald-300 mt-1">
+                    Model aktif: {testResult.model}
                   </p>
                 )}
               </div>
             </div>
           )}
 
-          {/* Success Banner */}
+          {/* Save Success Banner */}
           {saveSuccess && (
             <div className="p-3.5 rounded-xl border bg-emerald-950/40 border-emerald-800/80 text-emerald-200 flex items-center gap-2.5 text-xs font-medium">
               <Check size={16} className="text-emerald-400" />
-              <span>Kunci API berhasil disimpan secara lokal di browser Anda!</span>
+              <span>Pengaturan {currentMeta.name} berhasil disimpan dan diaktifkan!</span>
             </div>
           )}
 
-          {/* Privacy & Security Note */}
-          <div className="p-3.5 rounded-xl bg-zinc-900/40 border border-zinc-800/60 space-y-1.5">
-            <div className="flex items-center gap-2 text-xs font-semibold text-zinc-300">
-              <ShieldCheck size={14} className="text-emerald-400" />
-              <span>Penyimpanan Lokal & Keamanan Privasi</span>
+          {/* Security & External Docs Note */}
+          <div className="pt-2 border-t border-zinc-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-zinc-400">
+            <div className="flex items-center gap-2">
+              <ShieldCheck size={14} className="text-emerald-400 shrink-0" />
+              <span>Disimpan lokal di browser (localStorage).</span>
             </div>
-            <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Kunci API disimpan hanya di perangkat Anda (<span className="font-mono text-zinc-300">localStorage</span>). 
-              Kunci dikirimkan langsung dari browser ke API Google Gemini tanpa perantara server eksternal pihak ketiga.
-            </p>
-          </div>
 
-          {/* External Link to get key */}
-          <div className="pt-1 flex items-center justify-between text-xs text-zinc-400 border-t border-zinc-900">
-            <span>Belum memiliki Kunci API Gemini?</span>
-            <a
-              href="https://aistudio.google.com/app/apikey"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 text-white hover:underline font-medium hover:text-zinc-200 transition-colors"
-            >
-              <span>Dapatkan di Google AI Studio</span>
-              <ExternalLink size={12} />
-            </a>
+            {currentMeta.docsUrl && (
+              <a
+                href={currentMeta.docsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-zinc-200 hover:text-white hover:underline font-medium transition-colors"
+              >
+                <span>Dapatkan key di {currentMeta.docsLabel}</span>
+                <ExternalLink size={12} />
+              </a>
+            )}
           </div>
         </div>
 
         {/* Footer Actions */}
-        <div className="px-6 py-4 border-t border-zinc-800/80 bg-zinc-900/50 flex items-center justify-between gap-3">
+        <div className="px-6 py-4 border-t border-zinc-800 bg-zinc-900/60 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <button
             type="button"
             onClick={handleTest}
-            disabled={isTesting || (!apiKeyInput.trim() && !currentLocalKey)}
-            className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 disabled:cursor-not-allowed border border-zinc-700/80 text-xs font-medium text-zinc-200 transition-all shadow-sm"
+            disabled={isTesting}
+            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 disabled:cursor-not-allowed border border-zinc-700 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap shrink-0"
           >
             {isTesting ? (
               <>
                 <RefreshCw size={13} className="animate-spin text-zinc-400" />
-                <span>Memeriksa Kunci...</span>
+                <span>Menguji Koneksi...</span>
               </>
             ) : (
               <>
-                <Sparkles size={13} />
-                <span>Uji Kunci API</span>
+                <Zap size={13} />
+                <span>Uji Koneksi AI</span>
               </>
             )}
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 ml-auto">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl text-xs font-medium text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors"
+              className="px-4 py-2 rounded-xl text-xs font-medium text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
             >
               Batal
             </button>
             <button
               type="button"
               onClick={handleSave}
-              disabled={!apiKeyInput.trim()}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 disabled:bg-zinc-800 disabled:text-zinc-500 text-black font-semibold text-xs transition-all shadow-sm active:scale-95 disabled:cursor-not-allowed"
+              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black font-semibold text-xs transition-all active:scale-95 whitespace-nowrap shrink-0"
             >
               <Check size={14} strokeWidth={2.5} />
-              <span>Simpan Kunci</span>
+              <span>Simpan & Aktifkan</span>
             </button>
           </div>
         </div>

@@ -4,11 +4,17 @@ import { ChatInput } from './components/ChatInput';
 import { MessageList } from './components/MessageList';
 import { BrandLogo } from './components/BrandLogo';
 import { ApiKeyModal } from './components/ApiKeyModal';
-import { Conversation, Message, ChatMode } from './types';
-import { getGeminiResponse } from './services/geminiService';
+import { Conversation, Message, ChatMode, ProviderId } from './types';
+import { sendAiChatMessage } from './services/geminiService';
 import { exportConversationToDocx } from './services/exportDocx';
-import { hasConfiguredApiKey, getApiKeySource, subscribeToApiKeyChanges } from './services/apiKeyStorage';
-import { Menu, FileDown, Check, Sparkles, Key } from 'lucide-react';
+import {
+  hasConfiguredApiKey,
+  getApiKeySource,
+  getActiveProviderConfig,
+  subscribeToApiKeyChanges,
+} from './services/apiKeyStorage';
+import { PROVIDERS } from './services/providers';
+import { Menu, FileDown, Check, SlidersHorizontal } from 'lucide-react';
 
 const App: React.FC = () => {
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -21,14 +27,20 @@ const App: React.FC = () => {
   const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
   const [hasApiKey, setHasApiKey] = useState<boolean>(hasConfiguredApiKey());
   const [apiKeySource, setApiKeySource] = useState<'local' | 'env' | 'none'>(getApiKeySource());
+  const [activeProviderId, setActiveProviderId] = useState<ProviderId>(() => getActiveProviderConfig().providerId);
+  const [activeModelName, setActiveModelName] = useState<string>(() => getActiveProviderConfig().config.model);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // Sync API Key status
+  // Sync Provider & API Key status
   useEffect(() => {
-    const unsubscribe = subscribeToApiKeyChanges(() => {
+    const syncState = () => {
       setHasApiKey(hasConfiguredApiKey());
       setApiKeySource(getApiKeySource());
-    });
+      const active = getActiveProviderConfig();
+      setActiveProviderId(active.providerId);
+      setActiveModelName(active.config.model || PROVIDERS[active.providerId].defaultModel);
+    };
+    const unsubscribe = subscribeToApiKeyChanges(syncState);
     return unsubscribe;
   }, []);
 
@@ -121,13 +133,14 @@ const App: React.FC = () => {
     try {
       if (!hasConfiguredApiKey()) {
         setIsApiKeyModalOpen(true);
+        const providerName = PROVIDERS[getActiveProviderConfig().providerId].name;
         throw new Error(
-          "Kunci API Google Gemini lokal belum diatur. Silakan masukkan Google Gemini API Key Anda melalui jendela pengaturan yang telah dibuka."
+          `Konfigurasi API untuk ${providerName} belum lengkap. Silakan atur Base URL, Model AI Chat, dan API Key melalui jendela Pengaturan API.`
         );
       }
 
       const history = currentConv.messages.map(m => ({ role: m.role, content: m.content }));
-      const response = await getGeminiResponse(content, mode, history);
+      const response = await sendAiChatMessage(content, mode, history);
       
       const assistantMsg: Message = {
         id: (Date.now() + 1).toString(),
@@ -135,7 +148,9 @@ const App: React.FC = () => {
         content: response.text,
         mode,
         timestamp: Date.now(),
-        groundingUrls: response.groundingUrls
+        groundingUrls: response.groundingUrls,
+        providerId: response.providerId,
+        modelUsed: response.modelUsed,
       };
 
       setConversations(prev => prev.map(c => 
@@ -147,7 +162,7 @@ const App: React.FC = () => {
       const errorMsg: Message = {
         id: (Date.now() + 1).toString(),
         role: 'assistant',
-        content: error?.message || "Sistem mengalami kendala teknis. Pastikan koneksi internet stabil atau coba gunakan mode lain.",
+        content: error?.message || "Sistem mengalami kendala teknis. Pastikan konfigurasi Base URL, Model AI Chat, dan API Key sudah benar.",
         mode,
         timestamp: Date.now()
       };
@@ -210,7 +225,7 @@ const App: React.FC = () => {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col relative min-w-0 bg-zinc-950">
         {/* Sleek Monochrome Header */}
-        <header className="h-16 border-b border-zinc-800/80 flex items-center justify-between px-4 sm:px-6 bg-zinc-950/90 backdrop-blur-xl sticky top-0 z-30 select-none">
+        <header className="h-16 border-b border-zinc-800/80 flex items-center justify-between gap-4 px-4 sm:px-6 bg-zinc-950/90 backdrop-blur-xl sticky top-0 z-30 select-none">
           <div className="flex items-center gap-3 sm:gap-4 min-w-0">
              <button 
                 onClick={() => setIsSidebarOpen(!isSidebarOpen)}
@@ -220,42 +235,31 @@ const App: React.FC = () => {
                 <Menu size={16} />
              </button>
 
-             {/* Brand Logo in header when sidebar is closed on desktop or on mobile */}
              <div className="flex items-center gap-3 min-w-0">
                {!isSidebarOpen && (
                  <BrandLogo size="sm" showText={false} className="hidden lg:flex" />
                )}
 
                <div className="min-w-0">
-                 <h2 className="font-semibold text-white text-xs sm:text-sm tracking-tight truncate max-w-[150px] sm:max-w-[280px]">
+                 <h2 className="font-semibold text-white text-xs sm:text-sm tracking-tight truncate max-w-[160px] sm:max-w-[280px]">
                    {activeConversation?.title || "Gemini Ultra Studio"}
                  </h2>
-                 <div className="flex items-center gap-1.5 mt-0.5">
-                   <div className="w-1.5 h-1.5 bg-white rounded-full animate-pulse"></div>
-                   <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-widest truncate">
-                     Monolith Engine Active
-                   </span>
-                 </div>
+                 <p className="text-[11px] font-mono text-zinc-400 truncate mt-0.5 max-w-[200px] sm:max-w-[320px]">
+                   {PROVIDERS[activeProviderId].name} · {activeModelName}
+                 </p>
                </div>
              </div>
           </div>
           
-          <div className="flex items-center gap-2 sm:gap-3">
-            {/* Local Gemini API Key Setting Action in Header */}
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            {/* Multi-Provider & Custom API Settings Button */}
             <button
               onClick={() => setIsApiKeyModalOpen(true)}
-              title="Kelola Kunci API Google Gemini Lokal"
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700/80 hover:border-zinc-600 text-zinc-200 hover:text-white rounded-xl text-xs font-mono font-medium transition-all shadow-sm active:scale-95"
+              title="Pengaturan Provider, Base URL, Model AI Chat & API Key"
+              className="flex items-center gap-2 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700/80 hover:border-zinc-600 text-zinc-200 hover:text-white rounded-xl text-xs font-medium transition-all shadow-sm active:scale-95 whitespace-nowrap shrink-0"
             >
-              <Key size={13} className={apiKeySource === 'local' ? 'text-emerald-400' : 'text-zinc-400'} />
-              <span className="hidden sm:inline">Kunci API</span>
-              <span className={`w-2 h-2 rounded-full ${
-                apiKeySource === 'local' 
-                  ? 'bg-emerald-400' 
-                  : apiKeySource === 'env' 
-                    ? 'bg-amber-400' 
-                    : 'bg-zinc-500 animate-pulse'
-              }`}></span>
+              <SlidersHorizontal size={13} className={hasApiKey ? 'text-emerald-400' : 'text-amber-400'} />
+              <span>Settings API</span>
             </button>
 
             {/* Download Full Conversation DOCX */}
@@ -264,7 +268,7 @@ const App: React.FC = () => {
                 onClick={handleExportFullConversation}
                 disabled={isExportingDocx}
                 title="Unduh seluruh riwayat chat dan referensi ke file Word .docx"
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700/80 hover:border-zinc-600 text-white rounded-xl text-xs font-mono font-medium transition-all shadow-sm active:scale-95"
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700/80 hover:border-zinc-600 text-white rounded-xl text-xs font-mono font-medium transition-all shadow-sm active:scale-95 whitespace-nowrap shrink-0"
               >
                 {isExportingDocx ? (
                   <>
@@ -284,17 +288,6 @@ const App: React.FC = () => {
                 )}
               </button>
             )}
-
-            {/* Monochrome Pro Tag */}
-            <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 bg-zinc-900 border border-zinc-800 rounded-lg text-zinc-300 font-mono text-[10px] uppercase tracking-wider">
-              <span className="w-1.5 h-1.5 rounded-full bg-zinc-400"></span>
-              <span>Ultra v2.5</span>
-            </div>
-            
-            {/* User Profile Monogram in Black & White */}
-            <div className="w-8 h-8 rounded-xl bg-white text-black font-semibold text-xs flex items-center justify-center border border-zinc-200 select-none shadow-sm">
-              GU
-            </div>
           </div>
         </header>
 
@@ -313,13 +306,19 @@ const App: React.FC = () => {
               onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
               hasApiKey={hasApiKey}
               apiKeySource={apiKeySource}
+              activeProviderName={PROVIDERS[activeProviderId].name}
+              activeModelName={activeModelName}
             />
           </div>
         </main>
 
         {/* Dynamic Chat Input */}
         <div className="bg-gradient-to-t from-zinc-950 via-zinc-950/95 to-transparent pt-6">
-          <ChatInput onSendMessage={handleSendMessage} disabled={isLoading} />
+          <ChatInput
+            onSendMessage={handleSendMessage}
+            disabled={isLoading}
+            onOpenSettings={() => setIsApiKeyModalOpen(true)}
+          />
         </div>
       </div>
     </div>

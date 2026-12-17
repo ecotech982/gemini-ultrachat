@@ -1,23 +1,37 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Plus, ArrowUp, Brain, Search, BookOpen, Microscope, Zap, SlidersHorizontal, Check } from 'lucide-react';
-import { ChatMode } from '../types';
+import { ArrowUp, Brain, Search, BookOpen, Microscope, Zap, SlidersHorizontal, Check } from 'lucide-react';
+import { ChatMode, ProviderId } from '../types';
+import { getActiveProviderConfig, subscribeToApiKeyChanges } from '../services/apiKeyStorage';
+import { PROVIDERS } from '../services/providers';
 
 interface ChatInputProps {
   onSendMessage: (content: string, mode: ChatMode) => void;
   disabled?: boolean;
+  onOpenSettings?: () => void;
 }
 
-export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled }) => {
+export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled, onOpenSettings }) => {
   const [input, setInput] = useState('');
   const [showOptions, setShowOptions] = useState(false);
   const [selectedMode, setSelectedMode] = useState<ChatMode>('normal');
+  const [providerId, setProviderId] = useState<ProviderId>(() => getActiveProviderConfig().providerId);
+  const [modelName, setModelName] = useState<string>(() => getActiveProviderConfig().config.model);
   const containerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const sync = () => {
+      const active = getActiveProviderConfig();
+      setProviderId(active.providerId);
+      setModelName(active.config.model || PROVIDERS[active.providerId].defaultModel);
+    };
+    return subscribeToApiKeyChanges(sync);
+  }, []);
 
   const modes: { id: ChatMode; label: string; icon: React.ReactNode; desc: string; badge: string }[] = [
     { id: 'normal', label: 'Standar Cepat', icon: <Zap size={15} />, desc: 'Respon responsif, efisien & ringkas', badge: 'Flash' },
     { id: 'thinking', label: 'Penalaran Berpikir', icon: <Brain size={15} />, desc: 'Langkah logika mendalam & problem solving', badge: 'Reasoning' },
-    { id: 'search', label: 'Pencarian Web', icon: <Search size={15} />, desc: 'Informasi real-time Google beserta URL referensi', badge: 'Live Grounding' },
+    { id: 'search', label: 'Pencarian Web', icon: <Search size={15} />, desc: 'Informasi terkini & referensi terstruktur', badge: 'Grounding' },
     { id: 'study', label: 'Studi Akademik', icon: <BookOpen size={15} />, desc: 'Pedagogi terstruktur, edukasi & teori', badge: 'Tutor' },
     { id: 'research', label: 'Riset Mendalam', icon: <Microscope size={15} />, desc: 'Sintesis komprehensif, multi-perspektif', badge: 'Synthesis' },
   ];
@@ -42,7 +56,6 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled })
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setInput(e.target.value);
-    // Auto-resize
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
       textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 180)}px`;
@@ -60,6 +73,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled })
   }, []);
 
   const activeMode = modes.find(m => m.id === selectedMode) || modes[0];
+  const activeProviderName = PROVIDERS[providerId].shortName;
 
   return (
     <div className="max-w-4xl mx-auto w-full px-4 pb-6 pt-1" ref={containerRef}>
@@ -68,10 +82,10 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled })
         {showOptions && (
           <div className="absolute bottom-full left-0 mb-3 bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl p-2 w-80 animate-in fade-in slide-in-from-bottom-2 duration-200 z-50">
             <div className="flex items-center justify-between px-3 py-2 border-b border-zinc-800/80 mb-1">
-              <span className="text-[10px] font-mono uppercase tracking-widest text-zinc-400 font-semibold">
-                Pilih Engine Mode
+              <span className="text-[11px] font-medium text-zinc-300">
+                Pilih Mode Percakapan
               </span>
-              <span className="text-[10px] font-mono text-zinc-400">5 Mode</span>
+              <span className="text-[11px] font-mono text-zinc-400">5 Mode</span>
             </div>
             
             <div className="space-y-1">
@@ -100,8 +114,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled })
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <p className="text-xs font-semibold truncate text-zinc-100">{mode.label}</p>
-                          <span className="font-mono text-[9px] uppercase px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 border border-zinc-700/60">
-                            {mode.badge}
+                          <span className="font-mono text-[10px] text-zinc-400">
+                            · {mode.badge}
                           </span>
                         </div>
                         <p className="text-[11px] text-zinc-400 truncate mt-0.5">{mode.desc}</p>
@@ -126,7 +140,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled })
               type="button"
               onClick={() => setShowOptions(!showOptions)}
               title="Ganti mode AI"
-              className="mb-1 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-750 text-zinc-200 hover:text-white border border-zinc-700/70 text-xs font-medium transition-colors shrink-0 select-none"
+              className="mb-1 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 hover:text-white border border-zinc-700/70 text-xs font-medium transition-colors shrink-0 select-none whitespace-nowrap"
             >
               <span className="text-zinc-300">{activeMode.icon}</span>
               <span className="text-[11px] font-medium hidden sm:inline">{activeMode.label}</span>
@@ -139,7 +153,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled })
               value={input}
               onChange={handleInputChange}
               onKeyDown={handleKeyDown}
-              placeholder={`Tanyakan apa saja dalam mode ${activeMode.label}...`}
+              placeholder={`Tanyakan apa saja via ${activeProviderName} (${activeMode.label})...`}
               className="flex-1 bg-transparent border-none focus:ring-0 text-zinc-100 placeholder-zinc-500 text-sm leading-relaxed resize-none max-h-48 py-2 px-1 focus:outline-none"
               rows={1}
               disabled={disabled}
@@ -157,13 +171,18 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled })
             </button>
           </div>
 
-          {/* Bottom metadata strip */}
-          <div className="px-4 py-1.5 border-t border-zinc-800/50 flex items-center justify-between text-[10px] text-zinc-400 font-mono">
-            <span className="truncate">
-              Mode: <span className="text-zinc-400 uppercase">{activeMode.id}</span>
-            </span>
-            <span className="hidden sm:inline">
-              Enter untuk kirim • Shift + Enter baris baru
+          {/* Bottom metadata strip (clean unboxed text) */}
+          <div className="px-4 py-1.5 border-t border-zinc-800/50 flex items-center justify-between gap-3 text-[11px] text-zinc-400 font-mono">
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="truncate hover:text-zinc-200 transition-colors text-left"
+              title="Klik untuk mengganti Provider atau Model AI Chat"
+            >
+              {activeProviderName} · {modelName}
+            </button>
+            <span className="hidden sm:inline shrink-0 text-zinc-500">
+              Enter kirim · Shift+Enter baris baru
             </span>
           </div>
         </div>

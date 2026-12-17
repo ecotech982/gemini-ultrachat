@@ -1,10 +1,10 @@
-
 import React, { useState, useEffect } from 'react';
-import { Plus, MessageSquare, Trash2, History, FileDown, Layers, CheckCircle2, Key, ShieldCheck } from 'lucide-react';
-import { Conversation } from '../types';
+import { Plus, MessageSquare, Trash2, History, FileDown, SlidersHorizontal } from 'lucide-react';
+import { Conversation, ProviderId } from '../types';
 import { exportConversationToDocx } from '../services/exportDocx';
 import { BrandLogo } from './BrandLogo';
-import { getLocalApiKey, getApiKeySource, subscribeToApiKeyChanges, maskApiKey } from '../services/apiKeyStorage';
+import { getActiveProviderConfig, hasConfiguredApiKey, subscribeToApiKeyChanges } from '../services/apiKeyStorage';
+import { PROVIDERS } from '../services/providers';
 
 interface SidebarProps {
   conversations: Conversation[];
@@ -24,14 +24,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenApiKeyModal,
 }) => {
   const [downloadingId, setDownloadingId] = React.useState<string | null>(null);
-  const [localKey, setLocalKey] = useState<string | null>(getLocalApiKey());
-  const [keySource, setKeySource] = useState<'local' | 'env' | 'none'>(getApiKeySource());
+  const [activeProvider, setActiveProvider] = useState<ProviderId>(() => getActiveProviderConfig().providerId);
+  const [activeModel, setActiveModel] = useState<string>(() => getActiveProviderConfig().config.model);
+  const [isReady, setIsReady] = useState<boolean>(() => hasConfiguredApiKey());
 
   useEffect(() => {
-    const unsubscribe = subscribeToApiKeyChanges(() => {
-      setLocalKey(getLocalApiKey());
-      setKeySource(getApiKeySource());
-    });
+    const sync = () => {
+      const cfg = getActiveProviderConfig();
+      setActiveProvider(cfg.providerId);
+      setActiveModel(cfg.config.model || PROVIDERS[cfg.providerId].defaultModel);
+      setIsReady(hasConfiguredApiKey());
+    };
+    const unsubscribe = subscribeToApiKeyChanges(sync);
     return unsubscribe;
   }, []);
 
@@ -48,6 +52,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
+  const providerMeta = PROVIDERS[activeProvider];
+
   return (
     <aside className="w-full bg-zinc-950 border-r border-zinc-800/80 flex flex-col h-full overflow-hidden select-none transition-all duration-300">
       {/* Brand Identity Header */}
@@ -57,43 +63,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* High-Contrast New Chat Action */}
         <button
           onClick={onNewChat}
-          className="w-full flex items-center justify-center gap-2.5 py-2.5 px-4 bg-white hover:bg-zinc-200 active:bg-zinc-300 text-black rounded-xl font-semibold text-xs tracking-tight transition-all shadow-sm active:scale-[0.98]"
+          className="w-full flex items-center justify-center gap-2.5 py-2.5 px-4 bg-white hover:bg-zinc-200 active:bg-zinc-300 text-black rounded-xl font-semibold text-xs tracking-tight transition-all shadow-sm active:scale-[0.98] whitespace-nowrap shrink-0"
         >
           <Plus size={15} strokeWidth={2.5} />
           <span>Percakapan Baru</span>
         </button>
 
-        {/* Local API Key Quick Setting Button in Sidebar */}
+        {/* Provider & Custom API Quick Setting Button in Sidebar */}
         <button
           type="button"
           onClick={onOpenApiKeyModal}
-          title="Atur Kunci API Google Gemini Lokal"
-          className="w-full flex items-center justify-between py-2 px-3 bg-zinc-900/80 hover:bg-zinc-800 border border-zinc-800/80 hover:border-zinc-700 rounded-xl text-xs transition-all group"
+          title="Atur Provider, Base URL, Model AI Chat, dan API Key"
+          className="w-full flex items-center justify-between py-2.5 px-3 bg-zinc-900/80 hover:bg-zinc-800 border border-zinc-800/80 hover:border-zinc-700 rounded-xl text-xs transition-all group gap-2"
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <Key size={13} className={keySource === 'local' ? 'text-emerald-400' : 'text-zinc-400 group-hover:text-white'} />
-            <span className="truncate text-zinc-300 group-hover:text-white font-medium">Kunci API Gemini</span>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <SlidersHorizontal size={13} className={isReady ? 'text-emerald-400 shrink-0' : 'text-zinc-400 group-hover:text-white shrink-0'} />
+            <div className="min-w-0 text-left">
+              <div className="truncate text-zinc-200 group-hover:text-white font-medium text-xs">
+                Settings API · {providerMeta.shortName}
+              </div>
+              <div className="truncate text-[10px] font-mono text-zinc-400">
+                {activeModel}
+              </div>
+            </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <span className={`w-2 h-2 rounded-full ${
-              keySource === 'local' 
-                ? 'bg-emerald-400' 
-                : keySource === 'env' 
-                  ? 'bg-amber-400' 
-                  : 'bg-zinc-500 animate-pulse'
-            }`} />
-            <span className="font-mono text-[9px] text-zinc-400 uppercase">
-              {keySource === 'local' ? 'Lokal' : keySource === 'env' ? 'Env' : 'Setel'}
-            </span>
-          </div>
+          <span className={`font-mono text-[10px] shrink-0 ${isReady ? 'text-emerald-400' : 'text-amber-400'}`}>
+            {isReady ? 'Siap' : 'Setel'}
+          </span>
         </button>
       </div>
 
       {/* History Header */}
       <div className="px-5 pt-4 pb-2 flex items-center justify-between">
-        <h4 className="text-[10px] font-mono font-medium text-zinc-400 uppercase tracking-widest flex items-center gap-2">
-          <History size={11} /> Riwayat ({conversations.length})
+        <h4 className="text-[11px] font-medium text-zinc-400 flex items-center gap-2">
+          <History size={12} /> Riwayat ({conversations.length})
         </h4>
       </div>
 
@@ -136,7 +140,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <span className="truncate text-xs font-medium leading-snug">
                       {conv.title || 'Percakapan Baru'}
                     </span>
-                    <span className="text-[10px] font-mono text-zinc-400">
+                    <span className="text-[10px] font-mono tabular-nums text-zinc-400">
                       {conv.messages.length} pesan
                     </span>
                   </div>
@@ -173,17 +177,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* Monochrome Minimalist Footer */}
-      <div className="p-3.5 border-t border-zinc-900 mt-auto bg-zinc-950/60 space-y-2">
-        <div className="flex items-center justify-between px-2 py-2 rounded-lg bg-zinc-900/60 border border-zinc-800/80 text-[11px] text-zinc-400">
-          <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-white animate-pulse"></span>
-            <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-300">Ultra Monolith</span>
-          </div>
-          <span className="font-mono text-[10px] text-zinc-400">v2.5</span>
+      {/* Minimalist Footer */}
+      <div className="p-3.5 border-t border-zinc-900 mt-auto bg-zinc-950/60">
+        <div className="flex items-center justify-between px-2.5 py-2 rounded-lg bg-zinc-900/50 border border-zinc-800/70 text-[11px] text-zinc-400">
+          <span className="truncate">6 Provider AI Ready</span>
+          <span className="font-mono text-[10px] text-zinc-400 shrink-0">Lokal</span>
         </div>
       </div>
     </aside>
   );
 };
-
