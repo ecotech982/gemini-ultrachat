@@ -148,7 +148,34 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, onKey
     setTestResult(null);
     try {
       const res = await testProviderConnection(selectedProvider, currentConfig);
-      setTestResult(res);
+      if (res.success) {
+        const trimmedBase = currentConfig.baseUrl.trim() || currentMeta.defaultBaseUrl;
+        const trimmedModel = currentConfig.model.trim() || currentMeta.defaultModel;
+        const trimmedKey = currentConfig.apiKey.trim();
+
+        const updatedSettings: ApiSettings = {
+          activeProvider: selectedProvider,
+          providers: {
+            ...settings.providers,
+            [selectedProvider]: {
+              baseUrl: trimmedBase,
+              model: trimmedModel,
+              apiKey: trimmedKey,
+            },
+          },
+        };
+
+        saveApiSettings(updatedSettings);
+        setSettings(updatedSettings);
+        if (onKeySaved) onKeySaved(trimmedKey);
+
+        setTestResult({
+          ...res,
+          message: `Koneksi ke ${currentMeta.name} berhasil! Pengaturan telah disimpan & diaktifkan.`,
+        });
+      } else {
+        setTestResult(res);
+      }
     } catch (err: any) {
       setTestResult({
         success: false,
@@ -383,7 +410,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, onKey
             </div>
 
             <input
-              type="url"
+              type="text"
+              inputMode="url"
               value={currentConfig.baseUrl}
               onChange={(e) => updateCurrentField('baseUrl', e.target.value)}
               placeholder={currentMeta.baseUrlPlaceholder}

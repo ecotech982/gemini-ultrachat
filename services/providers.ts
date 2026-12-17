@@ -51,8 +51,8 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     apiKeyPlaceholder: 'sk-or-v1-...',
     baseUrlPlaceholder: 'https://openrouter.ai/api/v1',
     modelPlaceholder: 'google/gemini-2.5-flash',
-    docsUrl: 'https://openrouter.ai/keys',
-    docsLabel: 'OpenRouter Keys',
+    docsUrl: 'https://openrouter.ai/models',
+    docsLabel: 'OpenRouter API & Models',
     requiresBaseUrl: true,
     apiStyle: 'openai',
   },
@@ -74,8 +74,8 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     apiKeyPlaceholder: 'sk-...',
     baseUrlPlaceholder: 'https://ai.sumopod.com/v1',
     modelPlaceholder: 'gpt-4o-mini',
-    docsUrl: 'https://ai.sumopod.com',
-    docsLabel: 'Sumopod Console',
+    docsUrl: 'https://sumopod.com/dashboard/ai/quickstart',
+    docsLabel: 'Sumopod Quickstart & Models',
     requiresBaseUrl: true,
     apiStyle: 'openai',
   },
@@ -96,8 +96,8 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     apiKeyPlaceholder: 'sk-nry-...',
     baseUrlPlaceholder: 'https://router.bynara.id/v1',
     modelPlaceholder: 'auto/bynara',
-    docsUrl: 'https://router.bynara.id',
-    docsLabel: 'NaraRouter Dashboard',
+    docsUrl: 'https://router.bynara.id/integrations',
+    docsLabel: 'NaraRouter Integrations & Models',
     requiresBaseUrl: true,
     apiStyle: 'openai',
   },
@@ -187,6 +187,11 @@ export const normalizeBaseUrl = (rawUrl: string): string => {
     trimmed = `${isLocal ? 'http' : 'https'}://${trimmed}`;
   }
 
+  // Normalize common OpenRouter /api paste without /v1
+  if (/^https?:\/\/(eu\.)?openrouter\.ai\/api$/i.test(trimmed)) {
+    trimmed = `${trimmed}/v1`;
+  }
+
   return trimmed;
 };
 
@@ -213,11 +218,16 @@ export const isLocalhostUrl = (url: string): boolean => {
 };
 
 /**
- * Determine if Google Gemini provider should use OpenAI-compatible mode (e.g. if user entered a /v1 or /openai base URL).
+ * Determine if Google Gemini provider should use OpenAI-compatible mode.
+ * For official generativelanguage.googleapis.com, only /openai or /chat/completions is OpenAI-compatible;
+ * /v1 or /v1beta stays native Gemini REST/SDK.
  */
 export const isOpenAiCompatibleGeminiUrl = (baseUrl: string): boolean => {
   const normalized = normalizeBaseUrl(baseUrl).toLowerCase();
   if (!normalized) return false;
+  if (normalized.includes('generativelanguage.googleapis.com')) {
+    return normalized.endsWith('/openai') || normalized.endsWith('/chat/completions');
+  }
   return (
     normalized.endsWith('/openai') ||
     normalized.endsWith('/v1') ||
@@ -233,6 +243,9 @@ export const buildChatCompletionsUrl = (baseUrl: string): string => {
   if (!normalized) return '';
   if (normalized.toLowerCase().endsWith('/chat/completions')) {
     return normalized;
+  }
+  if (normalized.toLowerCase().endsWith('/models')) {
+    return normalized.replace(/\/models$/i, '/chat/completions');
   }
   return `${normalized}/chat/completions`;
 };

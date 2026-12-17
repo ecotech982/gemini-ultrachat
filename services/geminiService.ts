@@ -14,13 +14,13 @@ import { ChatMode, ProviderId } from "../types";
 import {
   getActiveProviderConfig,
   extractProviderErrorMessage,
+  callOpenAiChatWithFallback,
 } from "./apiKeyStorage";
 import {
   PROVIDERS,
   normalizeBaseUrl,
   isLocalhostUrl,
   isOpenAiCompatibleGeminiUrl,
-  buildChatCompletionsUrl,
 } from "./providers";
 
 export class GeminiApiKeyMissingError extends Error {
@@ -87,7 +87,6 @@ const extractOpenAiCompatibleText = (data: any): string => {
     }
   }
 
-  // Fallback for Anthropic-style proxy responses
   if (Array.isArray(data?.content)) {
     const text = data.content
       .filter((b: any) => b?.type === 'text' || typeof b?.text === 'string')
@@ -96,7 +95,6 @@ const extractOpenAiCompatibleText = (data: any): string => {
     if (text.trim()) return text;
   }
 
-  // Fallback for Gemini-style proxy responses
   const geminiCandidateText = data?.candidates?.[0]?.content?.parts
     ?.map((p: any) => p?.text || '')
     .join('');
@@ -119,12 +117,13 @@ const runNativeGemini = async (
   baseUrl: string,
   modelName: string
 ): Promise<ChatExecutionResult> => {
-  const cleanBase = normalizeBaseUrl(baseUrl).replace(/\/(v1beta|v1)$/i, '');
+  const cleanBase = normalizeBaseUrl(baseUrl).replace(/\/(v1beta|v1)(\/models)?$/i, '');
   const isOfficialGoogle =
     !cleanBase ||
     cleanBase === 'https://generativelanguage.googleapis.com' ||
     cleanBase.startsWith('https://generativelanguage.googleapis.com/');
 
+  const cleanModel = modelName.replace(/^models\//, '');
   const systemInstruction = getSystemInstructionForMode(mode, true);
   const contents = history
     .filter((h) => h.content && h.content.trim().length > 0)
@@ -210,6 +209,10 @@ const runNativeGemini = async (
       }),
     });
 
+    if (res.headers.get('content-type')?.includes('text/html')) {
+      throw new Error('Relay proxy tidak tersedia.');
+    }
+
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const err: any = new Error(extractProviderErrorMessage(data, res.status));
@@ -233,8 +236,7 @@ const runNativeGemini = async (
       return await executeViaSdk(targetModel, useTools);
     } catch (sdkErr: any) {
       const msg = String(sdkErr?.message || '');
-      // If custom Gemini Base URL blocked by CORS in browser, transparently relay through server proxy
-      if (!isOfficialGoogle && (/failed to fetch|networkerror|cors/i.test(msg) || sdkErr?.name === 'TypeError')) {
+      if (/failed to fetch|networkerror|cors/i.test(msg) || sdkErr?.name === 'TypeError') {
         return await executeViaProxy(targetModel, useTools);
       }
       throw sdkErr;
@@ -242,35 +244,29 @@ const runNativeGemini = async (
   };
 
   try {
-    return await runAttempt(modelName, mode === 'search');
+    return await runAttempt(cleanModel, mode === 'search');
   } catch (err: any) {
     const status = err?.status;
     const msg = String(err?.message || '');
 
-    // Graceful retry if Google Search tool is unsupported on chosen model/proxy
     if (mode === 'search' && (status === 400 || /tool|search|grounding/i.test(msg))) {
-      try {
-        return await runAttempt(modelName, false);
-      } catch (innerErr) {
-        throw innerErr;
-      }
+      return await runAttempt(cleanModel, false);
     }
 
-    // Graceful fallback if configured model returns 404 (e.g., AI Studio vs public Gemini key mismatch)
     if (status === 404 || /not found|not_found|is not found/i.test(msg)) {
       const fallbackModel =
-        modelName === 'gemini-2.5-flash' ? 'gemini-4-hydrogen' : 'gemini-2.5-flash';
+        cleanModel === 'gemini-2.5-flash' ? 'gemini-4-hydrogen' : 'gemini-2.5-flash';
       try {
         return await runAttempt(fallbackModel, false);
       } catch {
         throw new Error(
-          `Model "${modelName}" tidak ditemukan (404) pada Google Gemini. Buka menu Pengaturan API dan klik "Muat Model" untuk memilih model yang tersedia bagi kunci Anda.`
+          `Model "${cleanModel}" tidak ditemukan (404) pada Google Gemini. Buka menu Settings API dan klik "Muat Daftar Model" untuk memilih model yang tersedia bagi kunci Anda.`
         );
       }
     }
 
     if (status === 400 || /API_KEY_INVALID|not valid/i.test(msg)) {
-      throw new Error("Kunci API Google Gemini tidak valid. Silakan periksa kembali di menu Pengaturan API.");
+      throw new Error("Kunci API Google Gemini tidak valid. Silakan periksa kembali di menu Settings API.");
     }
     if (status === 403 || /PERMISSION_DENIED/i.test(msg)) {
       throw new Error("Akses Google Gemini ditolak (403). Pastikan API Key Anda memiliki izin aktif.");
@@ -305,68 +301,19 @@ const runOpenAiCompatible = async (
     { role: 'user', content: prompt },
   ];
 
-  const payload = {
-    model: modelName,
-    messages,
-    stream: false,
-  };
+  const { ok, status, data } = await callOpenAiChatWithFallback({
+    providerId,
+    baseUrl,
+    apiKey,
+    payload: {
+      model: modelName,
+      messages,
+      stream: false,
+    },
+  });
 
-  const callDirectFetch = async () => {
-    const endpoint = buildChatCompletionsUrl(baseUrl);
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    };
-    if (apiKey) {
-      headers['Authorization'] = `Bearer ${apiKey}`;
-    }
-    if (providerId === 'openrouter') {
-      headers['X-Title'] = 'Gemini Ultra Studio';
-    }
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    return { res, data };
-  };
-
-  const callServerProxy = async () => {
-    const res = await fetch('/api/proxy/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        providerId,
-        baseUrl,
-        apiKey,
-        style: 'openai',
-        payload,
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    return { res, data };
-  };
-
-  let res: globalThis.Response;
-  let data: any;
-
-  if (isLocalhostUrl(baseUrl)) {
-    ({ res, data } = await callDirectFetch());
-  } else {
-    try {
-      ({ res, data } = await callServerProxy());
-      // If running in static mode without Express backend, fallback to direct browser fetch
-      if (res.status === 404 && !data?.error && !data?.choices) {
-        ({ res, data } = await callDirectFetch());
-      }
-    } catch {
-      ({ res, data } = await callDirectFetch());
-    }
-  }
-
-  if (!res.ok) {
-    throw new Error(extractProviderErrorMessage(data, res.status));
+  if (!ok) {
+    throw new Error(extractProviderErrorMessage(data, status));
   }
 
   const text = extractOpenAiCompatibleText(data);
@@ -400,19 +347,19 @@ export const sendAiChatMessage = async (
 
   if (!baseUrl) {
     throw new GeminiApiKeyMissingError(
-      `Base URL untuk ${meta.name} belum diatur. Silakan buka Pengaturan API untuk mengisi Base URL.`
+      `Base URL untuk ${meta.name} belum diatur. Silakan buka Settings API untuk mengisi Base URL.`
     );
   }
 
   if (!modelName) {
     throw new GeminiApiKeyMissingError(
-      `Nama Model AI Chat untuk ${meta.name} belum diatur. Silakan buka Pengaturan API untuk mengisi Model AI.`
+      `Nama Model AI Chat untuk ${meta.name} belum diatur. Silakan buka Settings API untuk mengisi Model AI.`
     );
   }
 
   if (providerId !== 'custom_proxy' && !apiKey) {
     throw new GeminiApiKeyMissingError(
-      `API Key untuk ${meta.name} belum diatur. Silakan masukkan API Key Anda melalui menu Pengaturan API.`
+      `API Key untuk ${meta.name} belum diatur. Silakan masukkan API Key Anda melalui menu Settings API.`
     );
   }
 
@@ -427,6 +374,6 @@ export const sendAiChatMessage = async (
 };
 
 /**
- * Backward-compatible alias used by App.tsx
+ * Backward-compatible alias
  */
 export const getGeminiResponse = sendAiChatMessage;

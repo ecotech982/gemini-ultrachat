@@ -1,4 +1,5 @@
 import express, { type Request, type Response } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -6,7 +7,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const isProd = process.env.NODE_ENV === 'production' || process.env.npm_lifecycle_event === 'start';
+const distDir = path.resolve(__dirname, 'dist');
+const hasDistBuild = fs.existsSync(path.join(distDir, 'index.html'));
+const isRunningTsx =
+  process.env.npm_lifecycle_event === 'dev' ||
+  process.execArgv.some((arg) => arg.includes('tsx')) ||
+  process.argv.some((arg) => arg.includes('tsx'));
+const isProd =
+  process.env.NODE_ENV === 'production' ||
+  process.env.npm_lifecycle_event === 'start' ||
+  (hasDistBuild && !isRunningTsx);
 
 const normalizeBaseUrl = (rawUrl: string): string => {
   let trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
@@ -19,6 +29,9 @@ const normalizeBaseUrl = (rawUrl: string): string => {
       trimmed.startsWith('10.') ||
       trimmed.startsWith('0.0.0.0');
     trimmed = `${isLocal ? 'http' : 'https'}://${trimmed}`;
+  }
+  if (/^https?:\/\/(eu\.)?openrouter\.ai\/api$/i.test(trimmed)) {
+    trimmed = `${trimmed}/v1`;
   }
   return trimmed;
 };
@@ -83,7 +96,6 @@ const parseUpstreamResponse = async (upstreamRes: globalThis.Response) => {
     return { isJson: false, data: null, rawText: '' };
   }
 
-  // Handle standard JSON responses
   if (contentType.includes('application/json') || rawText.trim().startsWith('{') || rawText.trim().startsWith('[')) {
     try {
       return { isJson: true, data: JSON.parse(rawText), rawText };
@@ -92,7 +104,6 @@ const parseUpstreamResponse = async (upstreamRes: globalThis.Response) => {
     }
   }
 
-  // Handle accidental SSE streaming response when proxy ignores stream: false
   if (rawText.includes('data:')) {
     const lines = rawText.split('\n');
     let assembled = '';
@@ -143,15 +154,16 @@ async function startServer() {
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    res.setHeader('X-Proxy-Relay', '1');
     res.json({ ok: true });
   });
 
   /**
    * Transparent AI Chat Relay for OpenRouter, Sumopod, NaraRouter, Maia Router,
-   * Custom Proxy, and custom-base-url Google Gemini requests.
-   * Prevents browser CORS & Cloudflare WAF User-Agent issues without storing keys on server.
+   * Custom Proxy, and Google Gemini requests.
    */
   app.post('/api/proxy/chat', async (req: Request, res: Response) => {
+    res.setHeader('X-Proxy-Relay', '1');
     try {
       const { providerId, baseUrl, apiKey, payload, style } = req.body as {
         providerId?: string;
@@ -171,7 +183,7 @@ async function startServer() {
 
       if (style === 'gemini') {
         const model = String(payload?.model || 'gemini-2.5-flash').replace(/^models\//, '');
-        const cleanGeminiBase = normalizedBase.replace(/\/(v1beta|v1)$/i, '');
+        const cleanGeminiBase = normalizedBase.replace(/\/(v1beta|v1)(\/models)?$/i, '');
         const targetUrl = `${cleanGeminiBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
         const geminiPayload = { ...(payload || {}) };
@@ -196,15 +208,20 @@ async function startServer() {
         return;
       }
 
-      // OpenAI-compatible path
-      const buildEndpoint = (base: string) =>
-        base.toLowerCase().endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+      const buildEndpoint = (base: string) => {
+        if (base.toLowerCase().endsWith('/chat/completions')) return base;
+        if (base.toLowerCase().endsWith('/models')) return base.replace(/\/models$/i, '/chat/completions');
+        return `${base}/chat/completions`;
+      };
 
       let targetUrl = buildEndpoint(normalizedBase);
+      let currentPayload: Record<string, unknown> = { ...(payload || {}) };
+      const headers = buildHeaders(providerId || 'custom_proxy', apiKey || '', 'bearer');
+
       let upstreamRes = await fetchWithTimeout(targetUrl, {
         method: 'POST',
-        headers: buildHeaders(providerId || 'custom_proxy', apiKey || '', 'bearer'),
-        body: JSON.stringify(payload || {}),
+        headers,
+        body: JSON.stringify(currentPayload),
       });
 
       // Auto-retry with /v1/chat/completions if user omitted /v1 in Base URL
@@ -213,15 +230,41 @@ async function startServer() {
         !normalizedBase.toLowerCase().includes('/v1') &&
         !normalizedBase.toLowerCase().endsWith('/chat/completions')
       ) {
-        const fallbackUrl = `${normalizedBase}/v1/chat/completions`;
-        const retryRes = await fetchWithTimeout(fallbackUrl, {
+        targetUrl = `${normalizedBase}/v1/chat/completions`;
+        const retryRes = await fetchWithTimeout(targetUrl, {
           method: 'POST',
-          headers: buildHeaders(providerId || 'custom_proxy', apiKey || '', 'bearer'),
-          body: JSON.stringify(payload || {}),
+          headers,
+          body: JSON.stringify(currentPayload),
         });
         if (retryRes.status !== 404) {
           upstreamRes = retryRes;
         }
+      }
+
+      // If model rejects max_tokens (e.g. o1/o3/reasoning models), retry without max_tokens
+      if (upstreamRes.status === 400 && currentPayload.max_tokens !== undefined) {
+        const cloned = { ...currentPayload };
+        delete cloned.max_tokens;
+        const retryNoMax = await fetchWithTimeout(targetUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(cloned),
+        });
+        if (retryNoMax.ok) {
+          upstreamRes = retryNoMax;
+        } else {
+          upstreamRes = retryNoMax;
+        }
+      }
+
+      // If OpenRouter returns 402 (credits / max_tokens too large), retry with bounded max_tokens
+      if (upstreamRes.status === 402 && currentPayload.max_tokens === undefined) {
+        const retryBounded = await fetchWithTimeout(targetUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ ...currentPayload, max_tokens: 1024 }),
+        });
+        upstreamRes = retryBounded;
       }
 
       const parsed = await parseUpstreamResponse(upstreamRes);
@@ -253,6 +296,7 @@ async function startServer() {
    * Fetch available model list from any of the 6 providers.
    */
   app.post('/api/proxy/models', async (req: Request, res: Response) => {
+    res.setHeader('X-Proxy-Relay', '1');
     try {
       const { providerId, baseUrl, apiKey, style } = req.body as {
         providerId?: string;
@@ -270,7 +314,7 @@ async function startServer() {
       const normalizedBase = normalizeBaseUrl(baseUrl || '');
 
       if (style === 'gemini') {
-        const cleanGeminiBase = normalizedBase.replace(/\/(v1beta|v1)$/i, '');
+        const cleanGeminiBase = normalizedBase.replace(/\/(v1beta|v1)(\/models)?$/i, '');
         const targetUrl = `${cleanGeminiBase}/v1beta/models?key=${encodeURIComponent(apiKey || '')}`;
         const upstreamRes = await fetchWithTimeout(
           targetUrl,
@@ -357,7 +401,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.use((_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
@@ -365,7 +408,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://0.0.0.0:${PORT}`);
+    console.log(`Server running on http://0.0.0.0:${PORT} (mode: ${isProd ? 'production' : 'development'})`);
   });
 }
 
