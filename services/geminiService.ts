@@ -18,6 +18,7 @@ import {
   refreshServerGeminiStatus,
   safeParseResponse,
   isValidRelayResponse,
+  GEMINI_FALLBACK_MODELS,
 } from "./apiKeyStorage";
 import {
   PROVIDERS,
@@ -37,9 +38,10 @@ export interface ChatExecutionResult {
   groundingUrls?: { uri: string; title: string }[];
   providerId: ProviderId;
   modelUsed: string;
+  searchNotice?: string;
 }
 
-const getSystemInstructionForMode = (mode: ChatMode, isGemini: boolean): string => {
+const getSystemInstructionForMode = (mode: ChatMode, isGemini: boolean, allowWebSearchPrompt: boolean = true): string => {
   const formattingGuide = isGemini
     ? "Gunakan struktur paragraf yang rapi, jelas, dan spasi antar baris yang nyaman dibaca. Jika memberikan daftar, gunakan penomoran angka 1, 2, 3."
     : "Gunakan struktur paragraf yang rapi, jelas, dan spasi antar baris yang nyaman dibaca. Gunakan format daftar bernomor (1, 2, 3) atau blok kode bila relevan.";
@@ -48,7 +50,9 @@ const getSystemInstructionForMode = (mode: ChatMode, isGemini: boolean): string 
     case 'thinking':
       return `${formattingGuide} Anda adalah ahli logika dan analisis mendalam. Uraikan langkah penalaran secara sistematis, tajam, dan koheren sebelum menarik kesimpulan.`;
     case 'search':
-      return `${formattingGuide} Anda adalah asisten pencarian web yang akurat. Jawab prompt pengguna dengan informasi yang relevan dan faktual, serta WAJIB sertakan daftar link website referensi yang valid dalam format Markdown [Judul Website](https://...) yang berkaitan langsung dengan topik prompt pada bagian "Sumber Referensi:".`;
+      return allowWebSearchPrompt
+        ? `${formattingGuide} Anda adalah asisten pencarian web yang akurat. Jawab prompt pengguna dengan informasi yang relevan dan faktual, serta WAJIB sertakan daftar link website referensi yang valid dalam format Markdown [Judul Website](https://...) yang berkaitan langsung dengan topik prompt pada bagian "Sumber Referensi:".`
+        : `${formattingGuide} Anda adalah asisten informasi yang akurat. Jawab pertanyaan pengguna dengan jelas dan faktual berdasarkan pengetahuan yang tersedia. Jangan membuat atau mengarang URL website palsu.`;
     case 'study':
       return `${formattingGuide} Anda adalah tutor pendidikan yang sabar dan terstruktur. Jelaskan konsep dengan bahasa yang mudah dipahami, bertahap, beserta contoh konkret.`;
     case 'research':
@@ -64,6 +68,12 @@ const cleanExtractedUrl = (raw: string): string | null => {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (parsed.hostname === 'example.com' || parsed.hostname.endsWith('.example.com')) return null;
+    if (
+      parsed.hostname === 'aistudio.google.com' &&
+      (parsed.pathname.includes('rate-limit') || parsed.pathname.includes('docs/rate-limits'))
+    ) {
+      return null;
+    }
     return parsed.toString();
   } catch {
     return null;
@@ -258,18 +268,27 @@ const runNativeGemini = async (
       }
 
       const rawText = data?.text || 'Maaf, model tidak mengembalikan teks jawaban.';
+      const searchDisabled = Boolean(
+        typeof data?.searchNotice === 'string' &&
+          data.searchNotice.includes('tanpa pencarian web langsung')
+      );
       const groundingUrls =
         Array.isArray(data?.groundingUrls) && data.groundingUrls.length > 0
           ? data.groundingUrls
-          : extractReferenceUrls(data, rawText, mode === 'search');
+          : searchDisabled
+            ? extractReferenceUrls(data, rawText, false)
+            : extractReferenceUrls(data, rawText, mode === 'search');
       const text =
-        mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
+        mode === 'search' && !searchDisabled
+          ? appendReferencesIntoAnswerText(rawText, groundingUrls)
+          : rawText;
 
       return {
         text,
         groundingUrls,
         providerId: 'google_gemini',
         modelUsed: data?.modelUsed || cleanModel,
+        searchNotice: data?.searchNotice,
       };
     }
   } catch (err: any) {
@@ -287,7 +306,12 @@ const runNativeGemini = async (
 
   // Static hosting fallback when Express backend is absent and user provided their own API Key
   const targetBase = cleanBase || 'https://generativelanguage.googleapis.com';
-  const systemInstruction = getSystemInstructionForMode(mode, true);
+  const isSearchMode = mode === 'search';
+  const candidates = [
+    cleanModel,
+    ...GEMINI_FALLBACK_MODELS.filter((m) => m !== cleanModel),
+  ];
+
   const contents = history
     .filter((h) => h.content && h.content.trim().length > 0)
     .map((h) => ({
@@ -296,17 +320,18 @@ const runNativeGemini = async (
     }));
   contents.push({ role: 'user', parts: [{ text: prompt }] });
 
-  const executeDirectRest = async (useSearchTool: boolean) => {
+  const executeDirectRest = async (targetModel: string, useSearchTool: boolean) => {
+    const systemInstruction = getSystemInstructionForMode(mode, true, !isSearchMode || useSearchTool);
     const bodyPayload: Record<string, any> = {
       systemInstruction: { parts: [{ text: systemInstruction }] },
       contents,
     };
-    if (useSearchTool && mode === 'search') {
+    if (useSearchTool && isSearchMode) {
       bodyPayload.tools = [{ google_search: {} }];
     }
 
     const res = await fetch(
-      `${targetBase}/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`,
+      `${targetBase}/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`,
       {
         method: 'POST',
         headers: {
@@ -320,27 +345,98 @@ const runNativeGemini = async (
     return { res, parsed };
   };
 
-  let { res, parsed } = await executeDirectRest(mode === 'search');
-  if (!res.ok && res.status === 400 && mode === 'search') {
-    const retry = await executeDirectRest(false);
-    res = retry.res;
-    parsed = retry.parsed;
-  }
+  let lastStatus = 500;
+  let lastData: any = null;
+  let sawQuotaError = false;
 
-  if (!res.ok) {
+  // Pass 1: Try candidate models with requested mode (including google_search tool)
+  for (const candidateModel of candidates) {
+    const { res, parsed } = await executeDirectRest(candidateModel, isSearchMode);
+    if (res.ok) {
+      const rawText = extractOpenAiCompatibleText(parsed.data) || 'Maaf, model tidak mengembalikan teks jawaban.';
+      const groundingUrls = extractReferenceUrls(parsed.data, rawText, isSearchMode);
+      const text = isSearchMode ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
+      return {
+        text,
+        groundingUrls,
+        providerId: 'google_gemini',
+        modelUsed: candidateModel,
+        searchNotice:
+          candidateModel !== cleanModel
+            ? `Model "${cleanModel}" sedang terkendala, otomatis beralih ke "${candidateModel}".`
+            : undefined,
+      };
+    }
+
+    lastStatus = res.status;
+    lastData = parsed.data;
+    const errMsg = String(parsed.data?.error?.message || parsed.data?.message || '');
+
+    if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(errMsg)) {
+      throw new Error(extractProviderErrorMessage(parsed.data, res.status));
+    }
+
+    if (res.status === 429 || /quota|rate.?limit|resource_exhausted/i.test(errMsg)) {
+      sawQuotaError = true;
+      continue;
+    }
+
+    if (res.status === 404 || /not found|not_found/i.test(errMsg)) {
+      continue;
+    }
+
+    if (isSearchMode && (res.status === 400 || /tool|search|grounding/i.test(errMsg))) {
+      break;
+    }
+
     throw new Error(extractProviderErrorMessage(parsed.data, res.status));
   }
 
-  const rawText = extractOpenAiCompatibleText(parsed.data) || 'Maaf, model tidak mengembalikan teks jawaban.';
-  const groundingUrls = extractReferenceUrls(parsed.data, rawText, mode === 'search');
-  const text = mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
+  // Pass 2 (Search mode fallback): Retry without google_search tool if grounding hit quota/400
+  if (isSearchMode) {
+    for (const candidateModel of candidates) {
+      const { res, parsed } = await executeDirectRest(candidateModel, false);
+      if (res.ok) {
+        const rawText = extractOpenAiCompatibleText(parsed.data) || 'Maaf, model tidak mengembalikan teks jawaban.';
+        const reason = sawQuotaError
+          ? 'Kuota Google Search grounding sedang dibatasi (429)'
+          : 'Fitur Google Search grounding tidak tersedia untuk model/kunci ini';
+        const switchNote =
+          candidateModel !== cleanModel
+            ? ` dan model dialihkan dari "${cleanModel}" ke "${candidateModel}"`
+            : '';
+        return {
+          text: rawText,
+          groundingUrls: undefined,
+          providerId: 'google_gemini',
+          modelUsed: candidateModel,
+          searchNotice: `${reason}${switchNote}. Jawaban ini dihasilkan tanpa pencarian web langsung.`,
+        };
+      }
 
-  return {
-    text,
-    groundingUrls,
-    providerId: 'google_gemini',
-    modelUsed: cleanModel,
-  };
+      lastStatus = res.status;
+      lastData = parsed.data;
+      const errMsg = String(parsed.data?.error?.message || parsed.data?.message || '');
+      if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(errMsg)) {
+        throw new Error(extractProviderErrorMessage(parsed.data, res.status));
+      }
+      if (res.status === 429 || /quota|rate.?limit|resource_exhausted/i.test(errMsg)) {
+        sawQuotaError = true;
+        continue;
+      }
+      if (res.status === 404 || /not found|not_found/i.test(errMsg)) {
+        continue;
+      }
+    }
+  }
+
+  if (sawQuotaError) {
+    throw new Error(
+      'Batas kuota / rate limit Google Gemini tercapai (429) pada semua model yang dicoba. Tunggu beberapa saat, periksa kuota akun Google AI Studio Anda, atau beralih ke provider lain (OpenRouter / Sumopod / NaraRouter / Maia Router) di menu Settings API.'
+    );
+  }
+
+  throw new Error(extractProviderErrorMessage(lastData, lastStatus));
 };
 
 const runOpenAiCompatible = async (

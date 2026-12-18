@@ -46,6 +46,8 @@ export interface Message {
   groundingUrls?: { uri: string; title: string }[];
   providerId?: ProviderId;
   modelUsed?: string;
+  isError?: boolean;
+  searchNotice?: string;
 }
 
 export interface Conversation {

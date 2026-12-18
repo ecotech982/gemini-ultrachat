@@ -151,6 +151,7 @@ const App: React.FC = () => {
         groundingUrls: response.groundingUrls,
         providerId: response.providerId,
         modelUsed: response.modelUsed,
+        searchNotice: response.searchNotice,
       };
 
       setConversations(prev => prev.map(c => 
@@ -164,7 +165,8 @@ const App: React.FC = () => {
         role: 'assistant',
         content: error?.message || "Sistem mengalami kendala teknis. Pastikan konfigurasi Base URL, Model AI Chat, dan API Key sudah benar.",
         mode,
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        isError: true,
       };
       setConversations(prev => prev.map(c => 
         c.id === currentId ? { ...c, messages: [...c.messages, errorMsg] } : c

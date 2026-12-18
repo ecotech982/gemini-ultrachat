@@ -19,6 +19,13 @@ const SETTINGS_STORAGE_KEY = 'ai_provider_settings_v1';
 const LEGACY_GEMINI_KEY = 'gemini_local_api_key';
 const EVENT_NAME = 'ai_provider_settings_changed';
 
+export const GEMINI_FALLBACK_MODELS = [
+  'gemini-helium',
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-2.5-flash',
+];
+
 let serverGeminiKeyAvailable = false;
 let serverStatusChecked = false;
 let serverStatusPromise: Promise<boolean> | null = null;
@@ -293,7 +300,17 @@ export const extractProviderErrorMessage = (data: any, status?: number): string 
     return `Endpoint atau model tidak ditemukan (404): Periksa kembali Base URL dan nama Model AI Chat. ${rawMsg ? `(${rawMsg})` : ''}`.trim();
   }
   if (status === 429 || /rate.?limit|quota|resource_exhausted/i.test(rawMsg)) {
-    return `Batas kuota / rate limit tercapai (429). Coba lagi beberapa saat atau ganti model/API key. ${rawMsg ? `(${rawMsg})` : ''}`.trim();
+    const cleanedMsg = rawMsg
+      .replace(/For more information on this error,\s*head to:\s*https?:\/\/[^\s)]+\.?/gi, '')
+      .replace(/To monitor your current usage,\s*head to:\s*https?:\/\/[^\s)]+\.?/gi, '')
+      .replace(/Please check your plan and billing details\.?/gi, '')
+      .replace(/https?:\/\/aistudio\.google\.com\/(?:docs\/rate-limits|rate-limit)[^\s)]*/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (/exceeded your current quota|resource_exhausted|quota/i.test(rawMsg)) {
+      return 'Batas kuota / rate limit Google Gemini tercapai (429). Tunggu beberapa saat, ganti model di Settings API (misalnya gemini-helium atau gemini-3.5-flash-lite), periksa kuota akun Google AI Studio Anda, atau beralih ke provider lain.';
+    }
+    return `Batas kuota / rate limit tercapai (429). Coba lagi beberapa saat atau ganti model/API key.${cleanedMsg ? ` (${cleanedMsg})` : ''}`;
   }
   if (status && status >= 500) {
     return `Server provider sedang mengalami gangguan atau tidak dapat dijangkau (HTTP ${status}). ${rawMsg ? `(${rawMsg})` : ''}`.trim();
@@ -726,27 +743,24 @@ export const testProviderConnection = async (
   const testGeminiDirectRest = async (
     cleanGeminiBase: string,
     cleanModel: string
-  ): Promise<{ success: boolean; message: string; model?: string }> => {
+  ): Promise<{ success: boolean; message: string; model?: string; switchedFrom?: string }> => {
     const targetBase = cleanGeminiBase || 'https://generativelanguage.googleapis.com';
     const body = JSON.stringify({
       contents: [{ role: 'user', parts: [{ text: 'Ping test. Balas hanya dengan kata: OK' }] }],
     });
 
-    let res = await fetch(
-      `${targetBase}/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body,
-      }
-    );
+    const candidates = [
+      cleanModel,
+      ...GEMINI_FALLBACK_MODELS.filter((m) => m !== cleanModel),
+    ];
 
-    if (res.status === 404 && !baseUrl.toLowerCase().includes('/v1beta')) {
-      const retryV1 = await fetch(
-        `${targetBase}/v1/models/${encodeURIComponent(cleanModel)}:generateContent`,
+    let lastStatus = 502;
+    let lastData: any = null;
+    let sawQuotaError = false;
+
+    for (const candidateModel of candidates) {
+      let res = await fetch(
+        `${targetBase}/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`,
         {
           method: 'POST',
           headers: {
@@ -756,23 +770,71 @@ export const testProviderConnection = async (
           body,
         }
       );
-      if (retryV1.ok || retryV1.status !== 404) {
-        res = retryV1;
+
+      if (res.status === 404 && !baseUrl.toLowerCase().includes('/v1beta')) {
+        const retryV1 = await fetch(
+          `${targetBase}/v1/models/${encodeURIComponent(candidateModel)}:generateContent`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
+            body,
+          }
+        );
+        if (retryV1.ok || retryV1.status !== 404) {
+          res = retryV1;
+        }
       }
+
+      const parsed = await safeParseResponse(res);
+      if (res.ok) {
+        const switched = candidateModel !== cleanModel;
+        return {
+          success: true,
+          switchedFrom: switched ? cleanModel : undefined,
+          message: switched
+            ? `Model "${cleanModel}" sedang terkena batas kuota/tidak tersedia. Otomatis beralih ke "${candidateModel}" — koneksi berhasil & pengaturan siap digunakan!`
+            : `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
+          model: candidateModel,
+        };
+      }
+
+      lastStatus = res.status;
+      lastData = parsed.data;
+      const errText = String(parsed.data?.error?.message || parsed.data?.message || '');
+
+      if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(errText)) {
+        return {
+          success: false,
+          message: extractProviderErrorMessage(parsed.data, res.status),
+        };
+      }
+
+      if (res.status === 429 || /quota|rate.?limit|resource_exhausted/i.test(errText)) {
+        sawQuotaError = true;
+        continue;
+      }
+
+      if (res.status === 404 || /not found|not_found/i.test(errText)) {
+        continue;
+      }
+
+      break;
     }
 
-    const parsed = await safeParseResponse(res);
-    if (!res.ok) {
+    if (sawQuotaError) {
       return {
         success: false,
-        message: extractProviderErrorMessage(parsed.data, res.status),
+        message:
+          'Batas kuota / rate limit Google Gemini tercapai (429) pada semua model yang dicoba. Tunggu beberapa saat, periksa kuota akun Google AI Studio Anda, atau beralih ke provider lain (OpenRouter / Sumopod / NaraRouter / Maia Router) di Settings API.',
       };
     }
 
     return {
-      success: true,
-      message: `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
-      model: cleanModel,
+      success: false,
+      message: extractProviderErrorMessage(lastData, lastStatus),
     };
   };
 

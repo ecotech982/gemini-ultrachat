@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Message, ChatMode } from '../types';
 import { 
   Brain, Search, BookOpen, Microscope, Zap, User, ExternalLink, 
-  ShieldCheck, ArrowRight, Globe, Link2, 
+  ShieldCheck, ArrowRight, Globe, Link2, AlertCircle,
   Copy, Check, FileText, Download, Terminal, Sparkles, Key
 } from 'lucide-react';
 import { exportMessageToDocx, formatMessageForCopy } from '../services/exportDocx';
@@ -452,13 +452,40 @@ export const MessageList: React.FC<MessageListProps> = ({
       {messages.map((msg, index) => {
         const isUser = msg.role === 'user';
 
+        const isErrorMsg =
+          !isUser &&
+          Boolean(
+            msg.isError ||
+              /Batas kuota \/ rate limit tercapai \(429\)|You exceeded your current quota|API_KEY_INVALID|Kunci API .* tidak valid|Server backend Gemini tidak dapat dijangkau|Batas kuota \/ rate limit Google Gemini tercapai/i.test(
+                msg.content
+              )
+          );
+
         // Derive fallback reference website links from message text if mode is 'search' and groundingUrls wasn't populated
         const referenceLinks: { uri: string; title: string }[] = (() => {
-          if (isUser) return [];
+          if (isUser || isErrorMsg) return [];
+          const sanitizeLinks = (links: { uri: string; title: string }[]) =>
+            links.filter((l) => {
+              try {
+                const u = new URL(l.uri);
+                if (
+                  u.hostname === 'aistudio.google.com' &&
+                  (u.pathname.includes('rate-limit') || u.pathname.includes('docs/rate-limits'))
+                ) {
+                  return false;
+                }
+                return true;
+              } catch {
+                return false;
+              }
+            });
           if (msg.groundingUrls && msg.groundingUrls.length > 0) {
-            return msg.groundingUrls;
+            return sanitizeLinks(msg.groundingUrls);
           }
-          if (msg.mode !== 'search') return [];
+          const searchDisabled = Boolean(
+            msg.searchNotice && msg.searchNotice.includes('tanpa pencarian web langsung')
+          );
+          if (msg.mode !== 'search' || searchDisabled) return [];
           const found: { uri: string; title: string }[] = [];
           const seen = new Set<string>();
           const push = (rawUri: string, title?: string) => {
@@ -467,6 +494,12 @@ export const MessageList: React.FC<MessageListProps> = ({
               const u = new URL(clean);
               if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
               if (u.hostname === 'example.com' || u.hostname.endsWith('.example.com')) return;
+              if (
+                u.hostname === 'aistudio.google.com' &&
+                (u.pathname.includes('rate-limit') || u.pathname.includes('docs/rate-limits'))
+              ) {
+                return;
+              }
               const finalUri = u.toString();
               if (seen.has(finalUri)) return;
               seen.add(finalUri);
@@ -575,24 +608,26 @@ export const MessageList: React.FC<MessageListProps> = ({
                     )}
 
                     {/* Export to Word .docx Button */}
-                    <button
-                      onClick={() => handleExportDocx(msgWithRefs, index)}
-                      disabled={exportingId === msg.id}
-                      title="Unduh jawaban dan referensi ke file Word .docx"
-                      className="flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 hover:border-zinc-600 text-white text-xs font-medium transition-all active:scale-95 disabled:opacity-50"
-                    >
-                      {exportingId === msg.id ? (
-                        <>
-                          <div className="w-3 h-3 border border-white border-t-transparent rounded-full animate-spin"></div>
-                          <span className="text-[10px] font-mono">Membuat...</span>
-                        </>
-                      ) : (
-                        <>
-                          <FileText size={12} />
-                          <span className="text-[10px] font-mono font-semibold">.DOCX</span>
-                        </>
-                      )}
-                    </button>
+                    {!isErrorMsg && (
+                      <button
+                        onClick={() => handleExportDocx(msgWithRefs, index)}
+                        disabled={exportingId === msg.id}
+                        title="Unduh jawaban dan referensi ke file Word .docx"
+                        className="flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 hover:border-zinc-600 text-white text-xs font-medium transition-all active:scale-95 disabled:opacity-50"
+                      >
+                        {exportingId === msg.id ? (
+                          <>
+                            <div className="w-3 h-3 border border-white border-t-transparent rounded-full animate-spin"></div>
+                            <span className="text-[10px] font-mono">Membuat...</span>
+                          </>
+                        ) : (
+                          <>
+                            <FileText size={12} />
+                            <span className="text-[10px] font-mono font-semibold">.DOCX</span>
+                          </>
+                        )}
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -601,26 +636,51 @@ export const MessageList: React.FC<MessageListProps> = ({
               <div className={`p-4 md:p-5 rounded-2xl shadow-sm overflow-hidden ${
                 isUser 
                   ? 'bg-white text-black rounded-tr-sm font-medium text-[14px] leading-relaxed border border-white' 
-                  : 'bg-zinc-900/90 text-zinc-200 border border-zinc-800/90 rounded-tl-sm w-full'
+                  : isErrorMsg
+                    ? 'bg-red-950/25 text-red-100 border border-red-900/60 rounded-tl-sm w-full'
+                    : 'bg-zinc-900/90 text-zinc-200 border border-zinc-800/90 rounded-tl-sm w-full'
               }`}>
                 {isUser ? (
                   <p className="whitespace-pre-wrap">{msg.content}</p>
                 ) : (
                   <>
-                    {renderFormattedContent(msg.content, msg.id)}
+                    {msg.searchNotice && !isErrorMsg && (
+                      <div className="mb-3 px-3 py-2 rounded-xl bg-amber-950/30 border border-amber-800/50 text-amber-200 text-xs flex items-start gap-2">
+                        <AlertCircle size={14} className="text-amber-400 shrink-0 mt-0.5" />
+                        <span>{msg.searchNotice}</span>
+                      </div>
+                    )}
 
-                    {(msg.content.includes("Kunci API") ||
+                    {isErrorMsg ? (
+                      <div className="flex items-start gap-2.5 text-sm leading-relaxed">
+                        <AlertCircle size={17} className="text-red-400 shrink-0 mt-0.5" />
+                        <div className="min-w-0 space-y-1">
+                          <p className="text-xs font-mono uppercase tracking-wider text-red-300 font-semibold">
+                            Gagal Memproses Permintaan
+                          </p>
+                          <p className="text-red-100/90 whitespace-pre-wrap break-words">{msg.content}</p>
+                        </div>
+                      </div>
+                    ) : (
+                      renderFormattedContent(msg.content, msg.id)
+                    )}
+
+                    {(isErrorMsg ||
+                      msg.content.includes("Kunci API") ||
                       msg.content.includes("API key") ||
                       msg.content.includes("API Key") ||
                       msg.content.includes("Base URL") ||
                       msg.content.includes("Pengaturan API") ||
                       msg.content.includes("(401)") ||
                       msg.content.includes("(403)") ||
-                      msg.content.includes("(404)")) &&
+                      msg.content.includes("(404)") ||
+                      msg.content.includes("(429)")) &&
                       onOpenApiKeyModal && (
                       <div className="mt-3.5 pt-3 border-t border-zinc-800/80 flex items-center justify-between gap-3">
                         <span className="text-[11px] text-zinc-400">
-                          Perlu menyesuaikan Base URL, Model AI, atau API Key?
+                          {isErrorMsg
+                            ? 'Ganti model, periksa API Key, atau pilih provider lain?'
+                            : 'Perlu menyesuaikan Base URL, Model AI, atau API Key?'}
                         </span>
                         <button
                           type="button"
@@ -699,7 +759,7 @@ export const MessageList: React.FC<MessageListProps> = ({
               )}
 
               {/* Bottom Quick Docx Export Hint for AI Message */}
-              {!isUser && (
+              {!isUser && !isErrorMsg && (
                 <div className="flex items-center gap-3 pt-0.5 px-1 text-zinc-400 text-xs">
                   <button
                     onClick={() => handleExportDocx(msgWithRefs, index)}
