@@ -31,7 +31,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, disabled, o
   const modes: { id: ChatMode; label: string; icon: React.ReactNode; desc: string; badge: string }[] = [
     { id: 'normal', label: 'Standar Cepat', icon: <Zap size={15} />, desc: 'Respon responsif, efisien & ringkas', badge: 'Flash' },
     { id: 'thinking', label: 'Penalaran Berpikir', icon: <Brain size={15} />, desc: 'Langkah logika mendalam & problem solving', badge: 'Reasoning' },
-    { id: 'search', label: 'Pencarian Web', icon: <Search size={15} />, desc: 'Informasi terkini & referensi terstruktur', badge: 'Grounding' },
+    { id: 'search', label: 'Pencarian Web', icon: <Search size={15} />, desc: 'Informasi terkini & link website referensi', badge: 'Web Search' },
     { id: 'study', label: 'Studi Akademik', icon: <BookOpen size={15} />, desc: 'Pedagogi terstruktur, edukasi & teori', badge: 'Tutor' },
     { id: 'research', label: 'Riset Mendalam', icon: <Microscope size={15} />, desc: 'Sintesis komprehensif, multi-perspektif', badge: 'Synthesis' },
   ];

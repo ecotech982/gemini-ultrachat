@@ -10,7 +10,7 @@ import {
   getApiSettings,
   saveApiSettings,
   resetProviderConfig,
-  getEnvApiKey,
+  hasServerGeminiKey,
   maskApiKey,
   testProviderConnection,
   fetchAvailableModels,
@@ -52,7 +52,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, onKey
 
   const currentMeta = PROVIDERS[selectedProvider];
   const currentConfig: ProviderConfig = settings.providers[selectedProvider] || createDefaultProviderConfig(selectedProvider);
-  const envFallbackAvailable = selectedProvider === 'google_gemini' && Boolean(getEnvApiKey());
+  const envFallbackAvailable = selectedProvider === 'google_gemini' && hasServerGeminiKey();
 
   const combinedModelOptions = useMemo(() => {
     const set = new Set<string>([
@@ -257,7 +257,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, onKey
       return Boolean(cfg.baseUrl.trim() && cfg.model.trim());
     }
     if (pid === 'google_gemini') {
-      return Boolean(cfg.apiKey.trim() || getEnvApiKey());
+      return Boolean(cfg.apiKey.trim() || hasServerGeminiKey());
     }
     return Boolean(cfg.baseUrl.trim() && cfg.model.trim() && cfg.apiKey.trim());
   };

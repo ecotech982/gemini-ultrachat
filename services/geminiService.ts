@@ -9,17 +9,17 @@
  * 6. Custom Proxy (any OpenAI-compatible endpoint)
  */
 
-import { GoogleGenAI, GenerateContentResponse } from "@google/genai";
 import { ChatMode, ProviderId } from "../types";
 import {
   getActiveProviderConfig,
   extractProviderErrorMessage,
   callOpenAiChatWithFallback,
+  hasServerGeminiKey,
+  refreshServerGeminiStatus,
 } from "./apiKeyStorage";
 import {
   PROVIDERS,
   normalizeBaseUrl,
-  isLocalhostUrl,
   isOpenAiCompatibleGeminiUrl,
 } from "./providers";
 
@@ -46,7 +46,7 @@ const getSystemInstructionForMode = (mode: ChatMode, isGemini: boolean): string 
     case 'thinking':
       return `${formattingGuide} Anda adalah ahli logika dan analisis mendalam. Uraikan langkah penalaran secara sistematis, tajam, dan koheren sebelum menarik kesimpulan.`;
     case 'search':
-      return `${formattingGuide} Anda adalah asisten pencari informasi yang akurat. Berikan fakta terkini, terstruktur, dan jelas berdasarkan konteks yang tersedia.`;
+      return `${formattingGuide} Anda adalah asisten pencarian web yang akurat. Jawab prompt pengguna dengan informasi yang relevan dan faktual, serta WAJIB sertakan daftar link website referensi yang valid dalam format Markdown [Judul Website](https://...) yang berkaitan langsung dengan topik prompt pada bagian "Sumber Referensi:".`;
     case 'study':
       return `${formattingGuide} Anda adalah tutor pendidikan yang sabar dan terstruktur. Jelaskan konsep dengan bahasa yang mudah dipahami, bertahap, beserta contoh konkret.`;
     case 'research':
@@ -54,6 +54,107 @@ const getSystemInstructionForMode = (mode: ChatMode, isGemini: boolean): string 
     default:
       return `${formattingGuide} Anda adalah asisten AI yang cerdas, responsif, dan ringkas.`;
   }
+};
+
+const cleanExtractedUrl = (raw: string): string | null => {
+  const trimmed = raw.trim().replace(/[),.;:!?\]}>'"]+$/, '');
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.hostname === 'example.com' || parsed.hostname.endsWith('.example.com')) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+};
+
+const extractReferenceUrls = (
+  data: any,
+  text: string,
+  includeTextUrls: boolean
+): { uri: string; title: string }[] | undefined => {
+  const results: { uri: string; title: string }[] = [];
+  const seenUris = new Set<string>();
+
+  const pushLink = (rawUri?: string, rawTitle?: string) => {
+    if (!rawUri) return;
+    const validUri = cleanExtractedUrl(String(rawUri));
+    if (!validUri || seenUris.has(validUri)) return;
+    seenUris.add(validUri);
+    let fallbackHost = 'Referensi Terkait';
+    try {
+      fallbackHost = new URL(validUri).hostname.replace(/^www\./, '');
+    } catch {
+      // ignore
+    }
+    results.push({
+      uri: validUri,
+      title: (rawTitle || '').trim() || fallbackHost,
+    });
+  };
+
+  // 1. OpenAI / OpenRouter message annotations (url_citation)
+  const annotations = data?.choices?.[0]?.message?.annotations;
+  if (Array.isArray(annotations)) {
+    for (const ann of annotations) {
+      if (ann?.type === 'url_citation') {
+        pushLink(ann.url_citation?.url || ann.url, ann.url_citation?.title || ann.title);
+      } else if (ann?.url) {
+        pushLink(ann.url, ann.title);
+      }
+    }
+  }
+
+  // 2. Gateway / Perplexity citations array
+  if (Array.isArray(data?.citations)) {
+    for (const c of data.citations) {
+      if (typeof c === 'string') {
+        pushLink(c);
+      } else if (c && typeof c === 'object') {
+        pushLink(c.url || c.uri || c.link, c.title || c.name);
+      }
+    }
+  }
+
+  // 3. Generic sources / references / web_results arrays
+  for (const field of ['sources', 'references', 'web_results']) {
+    const arr = data?.[field];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (typeof item === 'string') {
+          pushLink(item);
+        } else if (item && typeof item === 'object') {
+          pushLink(item.url || item.uri || item.link, item.title || item.name);
+        }
+      }
+    }
+  }
+
+  // 4. Gemini groundingMetadata chunks if gateway forwarded Gemini payload
+  const chunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+  if (Array.isArray(chunks)) {
+    for (const c of chunks) {
+      if (c?.web?.uri) pushLink(c.web.uri, c.web.title);
+      else if (c?.retrievedContext?.uri) pushLink(c.retrievedContext.uri, c.retrievedContext.title);
+    }
+  }
+
+  // 5. Extract Markdown links & bare URLs from response text when in search mode or markdown links exist
+  if (text) {
+    const mdRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+    let match: RegExpExecArray | null;
+    while ((match = mdRegex.exec(text)) !== null) {
+      pushLink(match[2], match[1]);
+    }
+    if (includeTextUrls) {
+      const bareRegex = /(https?:\/\/[^\s<>()[\]"']+)/g;
+      while ((match = bareRegex.exec(text)) !== null) {
+        pushLink(match[1]);
+      }
+    }
+  }
+
+  return results.length > 0 ? results : undefined;
 };
 
 /**
@@ -118,165 +219,55 @@ const runNativeGemini = async (
   modelName: string
 ): Promise<ChatExecutionResult> => {
   const cleanBase = normalizeBaseUrl(baseUrl).replace(/\/(v1beta|v1)(\/models)?$/i, '');
-  const isOfficialGoogle =
-    !cleanBase ||
-    cleanBase === 'https://generativelanguage.googleapis.com' ||
-    cleanBase.startsWith('https://generativelanguage.googleapis.com/');
-
   const cleanModel = modelName.replace(/^models\//, '');
-  const systemInstruction = getSystemInstructionForMode(mode, true);
-  const contents = history
-    .filter((h) => h.content && h.content.trim().length > 0)
-    .map((h) => ({
-      role: h.role === 'user' ? 'user' : 'model',
-      parts: [{ text: h.content }],
-    }));
-  contents.push({ role: 'user', parts: [{ text: prompt }] });
 
-  const executeViaSdk = async (
-    targetModel: string,
-    useTools: boolean
-  ): Promise<ChatExecutionResult> => {
-    const ai = new GoogleGenAI(
-      isOfficialGoogle
-        ? { apiKey }
-        : { apiKey, httpOptions: { baseUrl: cleanBase } }
-    );
+  const res = await fetch('/api/gemini/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      prompt,
+      mode,
+      history,
+      model: cleanModel,
+      baseUrl: cleanBase || 'https://generativelanguage.googleapis.com',
+      apiKey,
+    }),
+  });
 
-    const config: Record<string, any> = {
-      systemInstruction,
-    };
-    if (useTools && mode === 'search') {
-      config.tools = [{ googleSearch: {} }];
-    }
-
-    const response: GenerateContentResponse = await ai.models.generateContent({
-      model: targetModel,
-      contents: contents as any,
-      config,
-    });
-
-    const text = response.text || 'Maaf, model tidak mengembalikan teks jawaban.';
-    let groundingUrls: { uri: string; title: string }[] | undefined = undefined;
-    const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks;
-
-    if (chunks) {
-      const seenUris = new Set<string>();
-      groundingUrls = chunks
-        .filter((c: any) => {
-          if (c.web && c.web.uri && !seenUris.has(c.web.uri)) {
-            seenUris.add(c.web.uri);
-            return true;
-          }
-          return false;
-        })
-        .map((c: any) => ({
-          uri: c.web.uri,
-          title: c.web.title || 'Referensi Terkait',
-        }));
-    }
-
-    return {
-      text,
-      groundingUrls,
-      providerId: 'google_gemini',
-      modelUsed: targetModel,
-    };
-  };
-
-  const executeViaProxy = async (
-    targetModel: string,
-    useTools: boolean
-  ): Promise<ChatExecutionResult> => {
-    const payload: Record<string, any> = {
-      model: targetModel,
-      contents,
-      systemInstruction: { parts: [{ text: systemInstruction }] },
-    };
-    if (useTools && mode === 'search') {
-      payload.tools = [{ googleSearch: {} }];
-    }
-
-    const res = await fetch('/api/proxy/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        providerId: 'google_gemini',
-        baseUrl: cleanBase || 'https://generativelanguage.googleapis.com',
-        apiKey,
-        style: 'gemini',
-        payload,
-      }),
-    });
-
-    if (res.headers.get('content-type')?.includes('text/html')) {
-      throw new Error('Relay proxy tidak tersedia.');
-    }
-
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err: any = new Error(extractProviderErrorMessage(data, res.status));
-      err.status = res.status;
-      throw err;
-    }
-
-    const text = extractOpenAiCompatibleText(data) || 'Maaf, model tidak mengembalikan teks jawaban.';
-    return {
-      text,
-      providerId: 'google_gemini',
-      modelUsed: targetModel,
-    };
-  };
-
-  const runAttempt = async (targetModel: string, useTools: boolean) => {
-    if (isLocalhostUrl(cleanBase)) {
-      return executeViaSdk(targetModel, useTools);
-    }
-    try {
-      return await executeViaSdk(targetModel, useTools);
-    } catch (sdkErr: any) {
-      const msg = String(sdkErr?.message || '');
-      if (/failed to fetch|networkerror|cors/i.test(msg) || sdkErr?.name === 'TypeError') {
-        return await executeViaProxy(targetModel, useTools);
-      }
-      throw sdkErr;
-    }
-  };
-
-  try {
-    return await runAttempt(cleanModel, mode === 'search');
-  } catch (err: any) {
-    const status = err?.status;
-    const msg = String(err?.message || '');
-
-    if (mode === 'search' && (status === 400 || /tool|search|grounding/i.test(msg))) {
-      return await runAttempt(cleanModel, false);
-    }
-
-    if (status === 404 || /not found|not_found|is not found/i.test(msg)) {
-      const fallbackModel =
-        cleanModel === 'gemini-2.5-flash' ? 'gemini-4-hydrogen' : 'gemini-2.5-flash';
-      try {
-        return await runAttempt(fallbackModel, false);
-      } catch {
-        throw new Error(
-          `Model "${cleanModel}" tidak ditemukan (404) pada Google Gemini. Buka menu Settings API dan klik "Muat Daftar Model" untuk memilih model yang tersedia bagi kunci Anda.`
-        );
-      }
-    }
-
-    if (status === 400 || /API_KEY_INVALID|not valid/i.test(msg)) {
-      throw new Error("Kunci API Google Gemini tidak valid. Silakan periksa kembali di menu Settings API.");
-    }
-    if (status === 403 || /PERMISSION_DENIED/i.test(msg)) {
-      throw new Error("Akses Google Gemini ditolak (403). Pastikan API Key Anda memiliki izin aktif.");
-    }
-    if (status === 429 || /RESOURCE_EXHAUSTED/i.test(msg)) {
-      throw new Error("Batas kuota Google Gemini tercapai (429). Coba lagi beberapa saat atau gunakan model/provider lain.");
-    }
-
-    throw err;
+  if (res.headers.get('content-type')?.includes('text/html')) {
+    throw new Error('Server API Google Gemini tidak tersedia.');
   }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(extractProviderErrorMessage(data, res.status));
+  }
+
+  const text = data?.text || 'Maaf, model tidak mengembalikan teks jawaban.';
+  const groundingUrls =
+    Array.isArray(data?.groundingUrls) && data.groundingUrls.length > 0
+      ? data.groundingUrls
+      : extractReferenceUrls(data, text, mode === 'search');
+
+  return {
+    text,
+    groundingUrls,
+    providerId: 'google_gemini',
+    modelUsed: data?.modelUsed || cleanModel,
+  };
+};
+
+const appendReferencesIntoAnswerText = (
+  answerText: string,
+  links?: { uri: string; title: string }[]
+): string => {
+  if (!links || links.length === 0) return answerText;
+  const hasInlineLinks = /https?:\/\/[^\s<>()[\]"']+/i.test(answerText);
+  if (hasInlineLinks) return answerText;
+  const formattedRefs = links
+    .map((link, idx) => `${idx + 1}. [${link.title}](${link.uri})`)
+    .join('\n');
+  return `${answerText.trim()}\n\nSumber Referensi Website:\n\n${formattedRefs}`;
 };
 
 const runOpenAiCompatible = async (
@@ -288,7 +279,33 @@ const runOpenAiCompatible = async (
   modelName: string,
   apiKey: string
 ): Promise<ChatExecutionResult> => {
-  const systemInstruction = getSystemInstructionForMode(mode, false);
+  let systemInstruction = getSystemInstructionForMode(mode, false);
+  let liveSearchRefs: { uri: string; title: string; snippet?: string }[] = [];
+
+  if (mode === 'search') {
+    try {
+      const searchRes = await fetch('/api/search/web', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: prompt }),
+      });
+      if (searchRes.ok && !searchRes.headers.get('content-type')?.includes('text/html')) {
+        const searchData = await searchRes.json().catch(() => ({}));
+        if (Array.isArray(searchData?.results) && searchData.results.length > 0) {
+          liveSearchRefs = searchData.results;
+          const refsContext = liveSearchRefs
+            .map(
+              (r, i) =>
+                `[${i + 1}] ${r.title}\nURL: ${r.uri}${r.snippet ? `\nRingkasan: ${r.snippet}` : ''}`
+            )
+            .join('\n\n');
+          systemInstruction += `\n\nGunakan informasi berikut dari hasil pencarian web terkini jika relevan dengan prompt pengguna, dan cantumkan link referensi website tersebut ke dalam jawaban Anda dalam format Markdown [Judul](URL):\n\n${refsContext}`;
+        }
+      }
+    } catch {
+      // ignore if search endpoint unreachable
+    }
+  }
 
   const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
     { role: 'system', content: systemInstruction },
@@ -301,30 +318,55 @@ const runOpenAiCompatible = async (
     { role: 'user', content: prompt },
   ];
 
+  const payload: Record<string, any> = {
+    model: modelName,
+    messages,
+    stream: false,
+  };
+
+  if (mode === 'search' && providerId === 'openrouter') {
+    payload.plugins = [{ id: 'web', max_results: 5 }];
+  }
+
   const { ok, status, data } = await callOpenAiChatWithFallback({
     providerId,
     baseUrl,
     apiKey,
-    payload: {
-      model: modelName,
-      messages,
-      stream: false,
-    },
+    payload,
   });
 
   if (!ok) {
     throw new Error(extractProviderErrorMessage(data, status));
   }
 
-  const text = extractOpenAiCompatibleText(data);
+  let text = extractOpenAiCompatibleText(data);
   if (!text) {
     throw new Error(
       `Provider ${PROVIDERS[providerId].name} merespons sukses tetapi tidak mengembalikan teks jawaban pada model "${modelName}".`
     );
   }
 
+  let groundingUrls = extractReferenceUrls(data, text, mode === 'search');
+
+  if (mode === 'search' && liveSearchRefs.length > 0) {
+    const merged: { uri: string; title: string }[] = [...(groundingUrls || [])];
+    const seen = new Set(merged.map((m) => m.uri));
+    for (const ref of liveSearchRefs) {
+      if (!seen.has(ref.uri)) {
+        seen.add(ref.uri);
+        merged.push({ uri: ref.uri, title: ref.title });
+      }
+    }
+    groundingUrls = merged.length > 0 ? merged : undefined;
+  }
+
+  if (mode === 'search' && groundingUrls && groundingUrls.length > 0) {
+    text = appendReferencesIntoAnswerText(text, groundingUrls);
+  }
+
   return {
     text,
+    groundingUrls,
     providerId,
     modelUsed: data?.model || modelName,
   };
@@ -357,7 +399,15 @@ export const sendAiChatMessage = async (
     );
   }
 
-  if (providerId !== 'custom_proxy' && !apiKey) {
+  if (providerId === 'google_gemini' && !apiKey && !hasServerGeminiKey()) {
+    await refreshServerGeminiStatus();
+  }
+
+  if (
+    providerId !== 'custom_proxy' &&
+    !apiKey &&
+    !(providerId === 'google_gemini' && hasServerGeminiKey())
+  ) {
     throw new GeminiApiKeyMissingError(
       `API Key untuk ${meta.name} belum diatur. Silakan masukkan API Key Anda melalui menu Settings API.`
     );

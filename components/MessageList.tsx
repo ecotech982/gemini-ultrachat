@@ -180,12 +180,57 @@ export const MessageList: React.FC<MessageListProps> = ({
             );
           }
 
-          // Format inline bold (**text**) and inline code (`code`) safely
+          // Format inline markdown links ([label](url)), bare URLs, bold (**text**), and inline code (`code`) safely
+          const renderLinkifiedSegment = (segment: string, keyPrefix: string) => {
+            const linkTokens = segment.split(/(\[[^\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()[\]"']+)/g);
+            return linkTokens.map((subTok, sIdx) => {
+              const mdMatch = subTok.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+              if (mdMatch) {
+                const cleanUrl = mdMatch[2].replace(/[),.;:!?\]}>'"]+$/, '');
+                return (
+                  <a
+                    key={`${keyPrefix}-${sIdx}`}
+                    href={cleanUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-sky-400 hover:text-sky-300 underline decoration-sky-400/50 underline-offset-2 inline-flex items-center gap-1 transition-colors break-words"
+                  >
+                    <span>{mdMatch[1]}</span>
+                    <ExternalLink size={11} className="inline shrink-0 opacity-80" />
+                  </a>
+                );
+              }
+              if (/^https?:\/\//i.test(subTok)) {
+                const cleanUrl = subTok.replace(/[),.;:!?\]}>'"]+$/, '');
+                const trailing = subTok.slice(cleanUrl.length);
+                return (
+                  <React.Fragment key={`${keyPrefix}-${sIdx}`}>
+                    <a
+                      href={cleanUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-sky-400 hover:text-sky-300 underline decoration-sky-400/50 underline-offset-2 inline-flex items-center gap-1 transition-colors break-all"
+                    >
+                      <span>{cleanUrl}</span>
+                      <ExternalLink size={11} className="inline shrink-0 opacity-80" />
+                    </a>
+                    {trailing}
+                  </React.Fragment>
+                );
+              }
+              return <React.Fragment key={`${keyPrefix}-${sIdx}`}>{subTok}</React.Fragment>;
+            });
+          };
+
           const renderInlineText = (text: string) => {
             const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
             return tokens.map((tok, tIdx) => {
               if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-                return <strong key={tIdx} className="font-semibold text-white">{tok.slice(2, -2)}</strong>;
+                return (
+                  <strong key={tIdx} className="font-semibold text-white">
+                    {renderLinkifiedSegment(tok.slice(2, -2), `b-${tIdx}`)}
+                  </strong>
+                );
               }
               if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
                 return (
@@ -194,7 +239,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                   </code>
                 );
               }
-              return <React.Fragment key={tIdx}>{tok}</React.Fragment>;
+              return <React.Fragment key={tIdx}>{renderLinkifiedSegment(tok, `t-${tIdx}`)}</React.Fragment>;
             });
           };
 
@@ -251,7 +296,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                 }
 
                 return (
-                  <p key={pIdx} className="text-zinc-300 text-sm leading-relaxed">
+                  <p key={pIdx} className="text-zinc-300 text-sm leading-relaxed whitespace-pre-line">
                     {renderInlineText(trimmed)}
                   </p>
                 );
@@ -407,6 +452,45 @@ export const MessageList: React.FC<MessageListProps> = ({
       {messages.map((msg, index) => {
         const isUser = msg.role === 'user';
 
+        // Derive fallback reference website links from message text if mode is 'search' and groundingUrls wasn't populated
+        const referenceLinks: { uri: string; title: string }[] = (() => {
+          if (isUser) return [];
+          if (msg.groundingUrls && msg.groundingUrls.length > 0) {
+            return msg.groundingUrls;
+          }
+          if (msg.mode !== 'search') return [];
+          const found: { uri: string; title: string }[] = [];
+          const seen = new Set<string>();
+          const push = (rawUri: string, title?: string) => {
+            const clean = rawUri.trim().replace(/[),.;:!?\]}>'"]+$/, '');
+            try {
+              const u = new URL(clean);
+              if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+              if (u.hostname === 'example.com' || u.hostname.endsWith('.example.com')) return;
+              const finalUri = u.toString();
+              if (seen.has(finalUri)) return;
+              seen.add(finalUri);
+              found.push({
+                uri: finalUri,
+                title: (title || '').trim() || u.hostname.replace(/^www\./, ''),
+              });
+            } catch {
+              // ignore invalid URL
+            }
+          };
+          const mdRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+          let m: RegExpExecArray | null;
+          while ((m = mdRegex.exec(msg.content)) !== null) push(m[2], m[1]);
+          const bareRegex = /(https?:\/\/[^\s<>()[\]"']+)/g;
+          while ((m = bareRegex.exec(msg.content)) !== null) push(m[1]);
+          return found;
+        })();
+
+        const msgWithRefs: Message =
+          referenceLinks.length > 0 && (!msg.groundingUrls || msg.groundingUrls.length === 0)
+            ? { ...msg, groundingUrls: referenceLinks }
+            : msg;
+
         return (
           <div 
             key={msg.id} 
@@ -452,7 +536,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                   <div className="flex items-center gap-1.5">
                     {/* Copy Text Button */}
                     <button
-                      onClick={() => handleCopyText(msg, false)}
+                      onClick={() => handleCopyText(msgWithRefs, false)}
                       title="Salin isi teks jawaban"
                       className="flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 hover:border-zinc-700 text-zinc-300 hover:text-white text-xs transition-all active:scale-95"
                     >
@@ -470,9 +554,9 @@ export const MessageList: React.FC<MessageListProps> = ({
                     </button>
 
                     {/* Copy with references button */}
-                    {msg.groundingUrls && msg.groundingUrls.length > 0 && (
+                    {referenceLinks.length > 0 && (
                       <button
-                        onClick={() => handleCopyText(msg, true)}
+                        onClick={() => handleCopyText(msgWithRefs, true)}
                         title="Salin teks lengkap beserta URL referensi"
                         className="flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 hover:border-zinc-700 text-zinc-300 hover:text-white text-xs transition-all active:scale-95"
                       >
@@ -492,7 +576,7 @@ export const MessageList: React.FC<MessageListProps> = ({
 
                     {/* Export to Word .docx Button */}
                     <button
-                      onClick={() => handleExportDocx(msg, index)}
+                      onClick={() => handleExportDocx(msgWithRefs, index)}
                       disabled={exportingId === msg.id}
                       title="Unduh jawaban dan referensi ke file Word .docx"
                       className="flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 hover:border-zinc-600 text-white text-xs font-medium transition-all active:scale-95 disabled:opacity-50"
@@ -552,26 +636,34 @@ export const MessageList: React.FC<MessageListProps> = ({
                 )}
               </div>
 
-              {/* Verified Web Grounding Cards in Monochrome */}
-              {!isUser && msg.groundingUrls && msg.groundingUrls.length > 0 && (
+              {/* Verified Web Grounding / Website Reference Links */}
+              {!isUser && referenceLinks.length > 0 && (
                 <div className="w-full mt-2 animate-in fade-in duration-300">
                   <div className="flex items-center justify-between gap-2 mb-2 px-1 border-b border-zinc-800/80 pb-1.5">
                     <div className="flex items-center gap-1.5">
-                      <Globe size={13} className="text-zinc-400" />
-                      <span className="text-[10px] font-mono font-semibold uppercase tracking-wider text-zinc-300">
-                        Sumber Referensi Terverifikasi ({msg.groundingUrls.length})
+                      <Globe size={13} className="text-sky-400" />
+                      <span className="text-[10px] font-mono font-semibold uppercase tracking-wider text-zinc-200">
+                        Link Website Referensi ({referenceLinks.length})
                       </span>
                     </div>
                     <div className="px-2 py-0.5 bg-zinc-900 rounded border border-zinc-800 text-[9px] font-mono text-zinc-400">
-                      GOOGLE GROUNDING
+                      {msg.providerId === 'google_gemini' ? 'GOOGLE SEARCH' : 'PENCARIAN WEB'}
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {msg.groundingUrls.map((link, idx) => {
+                    {referenceLinks.map((link, idx) => {
                       let hostname = '';
+                      let displayUrl = link.uri;
                       try {
-                        hostname = new URL(link.uri).hostname.replace('www.', '');
+                        const parsedUrl = new URL(link.uri);
+                        hostname = parsedUrl.hostname.replace(/^www\./, '');
+                        if (parsedUrl.hostname.includes('vertexaisearch.cloud.google.com')) {
+                          displayUrl = hostname;
+                        } else {
+                          const cleanPath = parsedUrl.pathname === '/' ? '' : parsedUrl.pathname;
+                          displayUrl = `${hostname}${cleanPath}`;
+                        }
                       } catch {
                         hostname = 'web';
                       }
@@ -582,22 +674,23 @@ export const MessageList: React.FC<MessageListProps> = ({
                           href={link.uri}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="flex items-start gap-2.5 p-3 bg-zinc-900/50 hover:bg-zinc-900 border border-zinc-800 hover:border-zinc-700 rounded-xl transition-all group relative overflow-hidden"
+                          title={link.uri}
+                          className="flex items-start gap-2.5 p-3 bg-zinc-900/60 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/40 rounded-xl transition-all group relative overflow-hidden"
                         >
-                          <div className="w-7 h-7 rounded-lg bg-zinc-800 flex items-center justify-center shrink-0 group-hover:bg-zinc-700 text-zinc-400 group-hover:text-white transition-colors">
+                          <div className="w-7 h-7 rounded-lg bg-zinc-800 flex items-center justify-center shrink-0 group-hover:bg-sky-500/15 text-zinc-400 group-hover:text-sky-400 transition-colors">
                             <Globe size={14} />
                           </div>
 
-                          <div className="flex flex-col min-w-0 pr-4">
+                          <div className="flex flex-col min-w-0 pr-5">
                             <span className="text-xs font-medium text-zinc-200 truncate group-hover:text-white">
                               {link.title || hostname}
                             </span>
-                            <span className="text-[10px] font-mono text-zinc-400 truncate mt-0.5">
-                              {hostname}
+                            <span className="text-[10px] font-mono text-sky-400/90 group-hover:text-sky-300 truncate mt-0.5">
+                              {displayUrl}
                             </span>
                           </div>
 
-                          <ExternalLink size={12} className="absolute top-2.5 right-2.5 text-zinc-400 group-hover:text-white transition-colors" />
+                          <ExternalLink size={12} className="absolute top-2.5 right-2.5 text-zinc-500 group-hover:text-sky-400 transition-colors" />
                         </a>
                       );
                     })}
@@ -609,7 +702,7 @@ export const MessageList: React.FC<MessageListProps> = ({
               {!isUser && (
                 <div className="flex items-center gap-3 pt-0.5 px-1 text-zinc-400 text-xs">
                   <button
-                    onClick={() => handleExportDocx(msg, index)}
+                    onClick={() => handleExportDocx(msgWithRefs, index)}
                     className="text-[11px] font-mono text-zinc-400 hover:text-zinc-200 inline-flex items-center gap-1 transition-colors"
                   >
                     <Download size={11} /> Unduh Format Dokumen (.docx)

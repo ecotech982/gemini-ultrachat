@@ -1,4 +1,5 @@
 import express, { type Request, type Response } from 'express';
+import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -17,6 +18,296 @@ const isProd =
   process.env.NODE_ENV === 'production' ||
   process.env.npm_lifecycle_event === 'start' ||
   (hasDistBuild && !isRunningTsx);
+
+const getServerGeminiKey = (): string => {
+  const raw = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
+  if (!raw || raw === 'PLACEHOLDER_API_KEY') return '';
+  return raw;
+};
+
+const getGeminiSystemInstruction = (mode: string): string => {
+  const formattingGuide =
+    'Gunakan struktur paragraf yang rapi, jelas, dan spasi antar baris yang nyaman dibaca. Jika memberikan daftar, gunakan penomoran angka 1, 2, 3.';
+  switch (mode) {
+    case 'thinking':
+      return `${formattingGuide} Anda adalah ahli logika dan analisis mendalam. Uraikan langkah penalaran secara sistematis, tajam, dan koheren sebelum menarik kesimpulan.`;
+    case 'search':
+      return `${formattingGuide} Anda adalah asisten pencarian web yang akurat. Jawab prompt pengguna dengan informasi terkini dan faktual berdasarkan hasil pencarian, serta sertakan tautan sumber website referensi dalam format Markdown [Judul Website](https://...) bila tersedia.`;
+    case 'study':
+      return `${formattingGuide} Anda adalah tutor pendidikan yang sabar dan terstruktur. Jelaskan konsep dengan bahasa yang mudah dipahami, bertahap, beserta contoh konkret.`;
+    case 'research':
+      return `${formattingGuide} Anda adalah peneliti senior. Susun laporan riset komprehensif yang mencakup ringkasan eksekutif, analisis multi-perspektif, dan kesimpulan terstruktur.`;
+    default:
+      return `${formattingGuide} Anda adalah asisten AI yang cerdas, responsif, dan ringkas.`;
+  }
+};
+
+const createServerGeminiClient = (apiKey: string, baseUrl?: string): GoogleGenAI => {
+  const cleanBase = normalizeBaseUrl(baseUrl || '').replace(/\/(v1beta|v1)(\/models)?$/i, '');
+  const isOfficialGoogle =
+    !cleanBase ||
+    cleanBase === 'https://generativelanguage.googleapis.com' ||
+    cleanBase.startsWith('https://generativelanguage.googleapis.com/');
+
+  const httpOptions: { baseUrl?: string; headers: Record<string, string> } = {
+    headers: { 'User-Agent': 'aistudio-build' },
+  };
+  if (!isOfficialGoogle && cleanBase) {
+    httpOptions.baseUrl = cleanBase;
+  }
+
+  return new GoogleGenAI({ apiKey, httpOptions });
+};
+
+const extractGeminiErrorMessage = (err: any): { status: number; message: string } => {
+  const status = typeof err?.status === 'number' ? err.status : 500;
+  let message = String(err?.message || 'Gagal menghubungi layanan Google Gemini.');
+  if (message.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(message);
+      if (parsed?.error?.message) {
+        message = String(parsed.error.message);
+      }
+    } catch {
+      // keep original message
+    }
+  }
+  return { status, message };
+};
+
+const cleanExtractedUrl = (raw: string): string | null => {
+  const trimmed = raw.trim().replace(/[),.;:!?\]}>'"]+$/, '');
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.hostname === 'example.com' || parsed.hostname.endsWith('.example.com')) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+};
+
+const decodeXmlEntities = (str: string): string =>
+  str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .trim();
+
+const resolveGroundingRedirect = async (uri: string): Promise<string> => {
+  if (!uri.includes('vertexaisearch.cloud.google.com/grounding-api-redirect/')) {
+    return uri;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1800);
+  try {
+    const res = await fetch(uri, {
+      method: 'HEAD',
+      redirect: 'manual',
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    const loc = res.headers.get('location');
+    if (loc && /^https?:\/\//i.test(loc)) {
+      return loc;
+    }
+  } catch {
+    // keep original redirect URI
+  } finally {
+    clearTimeout(timer);
+  }
+  return uri;
+};
+
+const searchLiveWebReferences = async (
+  query: string,
+  maxResults = 5
+): Promise<{ uri: string; title: string; snippet?: string }[]> => {
+  const cleanQuery = query.trim().slice(0, 180);
+  if (!cleanQuery) return [];
+
+  const results: { uri: string; title: string; snippet?: string }[] = [];
+  const seen = new Set<string>();
+
+  const addResult = (rawUri?: string, rawTitle?: string, snippet?: string) => {
+    if (!rawUri || results.length >= maxResults) return;
+    const valid = cleanExtractedUrl(decodeXmlEntities(rawUri));
+    if (!valid || seen.has(valid)) return;
+    seen.add(valid);
+    let host = 'Referensi Web';
+    try {
+      host = new URL(valid).hostname.replace(/^www\./, '');
+    } catch {
+      // ignore
+    }
+    results.push({
+      uri: valid,
+      title: decodeXmlEntities(rawTitle || '') || host,
+      snippet: snippet ? decodeXmlEntities(snippet) : undefined,
+    });
+  };
+
+  const fetchGNews = async (hl: string, gl: string, ceid: string) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const url = `https://news.google.com/rss/search?q=${encodeURIComponent(cleanQuery)}&hl=${hl}&gl=${gl}&ceid=${ceid}`;
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+      });
+      if (!res.ok) return;
+      const xml = await res.text();
+      const items = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+      for (const item of items.slice(0, maxResults)) {
+        const title = (item.match(/<title>([\s\S]*?)<\/title>/) || [])[1];
+        const link = (item.match(/<link>([\s\S]*?)<\/link>/) || [])[1];
+        const pubDate = (item.match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1];
+        addResult(link, title, pubDate ? `Dipublikasikan: ${pubDate}` : undefined);
+      }
+    } catch {
+      // ignore search timeout/error
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const fetchWiki = async (lang: 'id' | 'en') => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    try {
+      const keywords = cleanQuery
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !['yang', 'dan', 'untuk', 'dari', 'apa', 'itu', 'adalah', 'jelaskan', 'tentang', 'terbaru', 'minggu', 'hari', 'ini', 'dengan', 'bagaimana'].includes(w));
+      const searchQ = keywords.length > 0 ? keywords.slice(0, 5).join(' ') : cleanQuery;
+      const url = `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(searchQ)}&srlimit=3&format=json`;
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'aistudio-build/1.0' },
+      });
+      if (!res.ok) return;
+      const data: any = await res.json();
+      const hits: any[] = Array.isArray(data?.query?.search) ? data.query.search : [];
+      for (const hit of hits) {
+        if (!hit?.title) continue;
+        const snippetText = String(hit.snippet || '').replace(/<[^>]+>/g, '');
+        const lowerTitleAndSnippet = `${hit.title} ${snippetText}`.toLowerCase();
+        const matchesKeyword =
+          keywords.length === 0 || keywords.some((k) => lowerTitleAndSnippet.includes(k));
+        if (!matchesKeyword) continue;
+        const pageUrl = `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(String(hit.title).replace(/ /g, '_'))}`;
+        addResult(pageUrl, `${hit.title} - Wikipedia`, snippetText);
+      }
+    } catch {
+      // ignore
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  await Promise.all([fetchGNews('id', 'ID', 'ID:id'), fetchWiki('id')]);
+  if (results.length < 2) {
+    await Promise.all([fetchGNews('en', 'US', 'US:en'), fetchWiki('en')]);
+  }
+
+  return results.slice(0, maxResults);
+};
+
+const appendReferencesIntoAnswerText = (
+  answerText: string,
+  links?: { uri: string; title: string }[]
+): string => {
+  if (!links || links.length === 0) return answerText;
+  const hasInlineLinks = /https?:\/\/[^\s<>()[\]"']+/i.test(answerText);
+  if (hasInlineLinks) return answerText;
+  const formattedRefs = links
+    .map((link, idx) => `${idx + 1}. [${link.title}](${link.uri})`)
+    .join('\n');
+  return `${answerText.trim()}\n\nSumber Referensi Website:\n\n${formattedRefs}`;
+};
+
+const extractGeminiGroundingUrls = async (
+  candidate: any,
+  text: string,
+  includeTextFallback: boolean
+): Promise<{ uri: string; title: string }[] | undefined> => {
+  const rawResults: { uri: string; title: string }[] = [];
+  const seenUris = new Set<string>();
+
+  const pushLink = (rawUri?: string, rawTitle?: string) => {
+    if (!rawUri) return;
+    const validUri = cleanExtractedUrl(String(rawUri));
+    if (!validUri || seenUris.has(validUri)) return;
+    seenUris.add(validUri);
+    let fallbackHost = 'Referensi Terkait';
+    try {
+      fallbackHost = new URL(validUri).hostname.replace(/^www\./, '');
+    } catch {
+      // ignore
+    }
+    rawResults.push({
+      uri: validUri,
+      title: (rawTitle || '').trim() || fallbackHost,
+    });
+  };
+
+  const chunks = candidate?.groundingMetadata?.groundingChunks;
+  if (Array.isArray(chunks)) {
+    for (const c of chunks) {
+      if (c?.web?.uri) {
+        pushLink(c.web.uri, c.web.title);
+      } else if (c?.retrievedContext?.uri) {
+        pushLink(c.retrievedContext.uri, c.retrievedContext.title);
+      }
+    }
+  }
+
+  const citationSources = candidate?.citationMetadata?.citationSources;
+  if (Array.isArray(citationSources)) {
+    for (const s of citationSources) {
+      if (s?.uri) {
+        pushLink(s.uri, s.title);
+      }
+    }
+  }
+
+  if (includeTextFallback && text) {
+    const mdRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+    let match: RegExpExecArray | null;
+    while ((match = mdRegex.exec(text)) !== null) {
+      pushLink(match[2], match[1]);
+    }
+    const bareRegex = /(https?:\/\/[^\s<>()[\]"']+)/g;
+    while ((match = bareRegex.exec(text)) !== null) {
+      pushLink(match[1]);
+    }
+  }
+
+  if (rawResults.length === 0) return undefined;
+
+  const resolved = await Promise.all(
+    rawResults.map(async (item) => ({
+      uri: await resolveGroundingRedirect(item.uri),
+      title: item.title,
+    }))
+  );
+
+  // Deduplicate after redirect resolution
+  const finalResults: { uri: string; title: string }[] = [];
+  const finalSeen = new Set<string>();
+  for (const item of resolved) {
+    if (!finalSeen.has(item.uri)) {
+      finalSeen.add(item.uri);
+      finalResults.push(item);
+    }
+  }
+  return finalResults.length > 0 ? finalResults : undefined;
+};
 
 const normalizeBaseUrl = (rawUrl: string): string => {
   let trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
@@ -158,6 +449,226 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.get('/api/gemini/status', (_req: Request, res: Response) => {
+    res.setHeader('X-Proxy-Relay', '1');
+    res.json({ hasServerKey: Boolean(getServerGeminiKey()) });
+  });
+
+  /**
+   * Live Web Search endpoint for Pencarian Web mode across all providers.
+   */
+  app.post('/api/search/web', async (req: Request, res: Response) => {
+    res.setHeader('X-Proxy-Relay', '1');
+    try {
+      const { query } = req.body as { query?: string };
+      const results = await searchLiveWebReferences(query || '', 5);
+      res.json({ results });
+    } catch {
+      res.json({ results: [] });
+    }
+  });
+
+  /**
+   * Server-side Google Gemini generation via @google/genai SDK.
+   */
+  app.post('/api/gemini/generate', async (req: Request, res: Response) => {
+    res.setHeader('X-Proxy-Relay', '1');
+    try {
+      const { prompt, mode = 'normal', history = [], model, baseUrl, apiKey } = req.body as {
+        prompt?: string;
+        mode?: string;
+        history?: { role: 'user' | 'assistant'; content: string }[];
+        model?: string;
+        baseUrl?: string;
+        apiKey?: string;
+      };
+
+      const effectiveKey = (apiKey || '').trim() || getServerGeminiKey();
+      if (!effectiveKey) {
+        res.status(401).json({
+          error: {
+            message: 'API Key untuk Google Gemini belum diatur. Silakan masukkan API Key di Settings API atau konfigurasikan GEMINI_API_KEY di server.',
+          },
+        });
+        return;
+      }
+
+      if (baseUrl && baseUrl.trim()) {
+        const check = validateTargetUrl(baseUrl);
+        if (!check.valid) {
+          res.status(400).json({ error: { message: check.error || 'Base URL tidak valid.' } });
+          return;
+        }
+      }
+
+      const trimmedPrompt = (prompt || '').trim();
+      if (!trimmedPrompt) {
+        res.status(400).json({ error: { message: 'Prompt tidak boleh kosong.' } });
+        return;
+      }
+
+      const cleanModel = (model || 'gemini-2.5-flash').trim().replace(/^models\//, '');
+      const systemInstruction = getGeminiSystemInstruction(mode);
+      const contents = (Array.isArray(history) ? history : [])
+        .filter((h) => h && typeof h.content === 'string' && h.content.trim().length > 0)
+        .map((h) => ({
+          role: h.role === 'user' ? 'user' : 'model',
+          parts: [{ text: h.content }],
+        }));
+      contents.push({ role: 'user', parts: [{ text: trimmedPrompt }] });
+
+      const ai = createServerGeminiClient(effectiveKey, baseUrl);
+
+      const executeOnce = async (targetModel: string, useTools: boolean) => {
+        const config: Record<string, unknown> = { systemInstruction };
+        if (useTools && mode === 'search') {
+          config.tools = [{ googleSearch: {} }];
+        }
+
+        const response: GenerateContentResponse = await ai.models.generateContent({
+          model: targetModel,
+          contents: contents as any,
+          config: config as any,
+        });
+
+        let text = response.text || 'Maaf, model tidak mengembalikan teks jawaban.';
+        let groundingUrls = await extractGeminiGroundingUrls(
+          response.candidates?.[0],
+          text,
+          mode === 'search'
+        );
+
+        if (mode === 'search' && (!groundingUrls || groundingUrls.length === 0)) {
+          const liveRefs = await searchLiveWebReferences(trimmedPrompt, 5);
+          if (liveRefs.length > 0) {
+            groundingUrls = liveRefs.map(({ uri, title }) => ({ uri, title }));
+          }
+        }
+
+        if (mode === 'search' && groundingUrls && groundingUrls.length > 0) {
+          text = appendReferencesIntoAnswerText(text, groundingUrls);
+        }
+
+        return {
+          text,
+          groundingUrls,
+          providerId: 'google_gemini',
+          modelUsed: targetModel,
+        };
+      };
+
+      try {
+        const result = await executeOnce(cleanModel, mode === 'search');
+        res.json(result);
+        return;
+      } catch (err: any) {
+        const { status, message: msg } = extractGeminiErrorMessage(err);
+
+        if (mode === 'search' && (status === 400 || /tool|search|grounding/i.test(msg))) {
+          const retryResult = await executeOnce(cleanModel, false);
+          res.json(retryResult);
+          return;
+        }
+
+        if (status === 404 || /not found|not_found|is not found/i.test(msg)) {
+          const fallbackModel =
+            cleanModel === 'gemini-2.5-flash' ? 'gemini-4-hydrogen' : 'gemini-2.5-flash';
+          try {
+            const fallbackResult = await executeOnce(fallbackModel, mode === 'search');
+            res.json(fallbackResult);
+            return;
+          } catch {
+            res.status(404).json({
+              error: {
+                message: `Model "${cleanModel}" tidak ditemukan (404) pada Google Gemini. Buka menu Settings API dan klik "Muat Daftar Model" untuk memilih model yang tersedia bagi kunci Anda.`,
+              },
+            });
+            return;
+          }
+        }
+
+        if (status === 400 || status === 401 || /API_KEY_INVALID|not valid/i.test(msg)) {
+          res.status(status === 401 ? 401 : 400).json({
+            error: {
+              message: 'Kunci API Google Gemini tidak valid. Silakan periksa kembali di menu Settings API.',
+            },
+          });
+          return;
+        }
+        if (status === 403 || /PERMISSION_DENIED/i.test(msg)) {
+          res.status(403).json({
+            error: {
+              message: 'Akses Google Gemini ditolak (403). Pastikan API Key Anda memiliki izin aktif.',
+            },
+          });
+          return;
+        }
+        if (status === 429 || /RESOURCE_EXHAUSTED/i.test(msg)) {
+          res.status(429).json({
+            error: {
+              message: 'Batas kuota Google Gemini tercapai (429). Coba lagi beberapa saat atau gunakan model/provider lain.',
+            },
+          });
+          return;
+        }
+
+        res.status(status >= 400 && status < 600 ? status : 500).json({
+          error: { message: msg || 'Gagal memproses permintaan Google Gemini.' },
+        });
+      }
+    } catch (err: any) {
+      res.status(502).json({
+        error: { message: err?.message || 'Gagal menghubungi layanan Google Gemini.' },
+      });
+    }
+  });
+
+  /**
+   * Server-side Google Gemini connection test via @google/genai SDK.
+   */
+  app.post('/api/gemini/test', async (req: Request, res: Response) => {
+    res.setHeader('X-Proxy-Relay', '1');
+    try {
+      const { baseUrl, model, apiKey } = req.body as {
+        baseUrl?: string;
+        model?: string;
+        apiKey?: string;
+      };
+
+      const effectiveKey = (apiKey || '').trim() || getServerGeminiKey();
+      if (!effectiveKey) {
+        res.status(400).json({ error: { message: 'API Key tidak boleh kosong.' } });
+        return;
+      }
+
+      if (baseUrl && baseUrl.trim()) {
+        const check = validateTargetUrl(baseUrl);
+        if (!check.valid) {
+          res.status(400).json({ error: { message: check.error || 'Base URL tidak valid.' } });
+          return;
+        }
+      }
+
+      const cleanModel = (model || 'gemini-2.5-flash').trim().replace(/^models\//, '');
+      const ai = createServerGeminiClient(effectiveKey, baseUrl);
+      await ai.models.generateContent({
+        model: cleanModel,
+        contents: 'Ping test. Balas hanya dengan kata: OK',
+      });
+
+      res.json({
+        success: true,
+        message: 'Koneksi ke Google Gemini berhasil! Pengaturan telah siap digunakan.',
+        model: cleanModel,
+      });
+    } catch (err: any) {
+      const { status, message } = extractGeminiErrorMessage(err);
+      res.status(status >= 400 && status < 600 ? status : 502).json({
+        error: { message },
+      });
+    }
+  });
+
   /**
    * Transparent AI Chat Relay for OpenRouter, Sumopod, NaraRouter, Maia Router,
    * Custom Proxy, and Google Gemini requests.
@@ -180,6 +691,8 @@ async function startServer() {
       }
 
       const normalizedBase = normalizeBaseUrl(baseUrl || '');
+      const effectiveApiKey =
+        (apiKey || '').trim() || (providerId === 'google_gemini' ? getServerGeminiKey() : '');
 
       if (style === 'gemini') {
         const model = String(payload?.model || 'gemini-2.5-flash').replace(/^models\//, '');
@@ -191,7 +704,7 @@ async function startServer() {
 
         const upstreamRes = await fetchWithTimeout(targetUrl, {
           method: 'POST',
-          headers: buildHeaders(providerId || 'google_gemini', apiKey || '', 'gemini'),
+          headers: buildHeaders(providerId || 'google_gemini', effectiveApiKey, 'gemini'),
           body: JSON.stringify(geminiPayload),
         });
 
@@ -216,7 +729,7 @@ async function startServer() {
 
       let targetUrl = buildEndpoint(normalizedBase);
       let currentPayload: Record<string, unknown> = { ...(payload || {}) };
-      const headers = buildHeaders(providerId || 'custom_proxy', apiKey || '', 'bearer');
+      const headers = buildHeaders(providerId || 'custom_proxy', effectiveApiKey, 'bearer');
 
       let upstreamRes = await fetchWithTimeout(targetUrl, {
         method: 'POST',
@@ -238,6 +751,21 @@ async function startServer() {
         });
         if (retryRes.status !== 404) {
           upstreamRes = retryRes;
+        }
+      }
+
+      // If model/gateway rejects plugins (e.g. web search plugin), retry cleanly without plugins
+      if ((upstreamRes.status === 400 || upstreamRes.status === 422) && currentPayload.plugins !== undefined) {
+        const cloned = { ...currentPayload };
+        delete cloned.plugins;
+        const retryNoPlugins = await fetchWithTimeout(targetUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(cloned),
+        });
+        if (retryNoPlugins.ok || retryNoPlugins.status !== 404) {
+          currentPayload = cloned;
+          upstreamRes = retryNoPlugins;
         }
       }
 
@@ -312,15 +840,17 @@ async function startServer() {
       }
 
       const normalizedBase = normalizeBaseUrl(baseUrl || '');
+      const effectiveApiKey =
+        (apiKey || '').trim() || (providerId === 'google_gemini' ? getServerGeminiKey() : '');
 
       if (style === 'gemini') {
         const cleanGeminiBase = normalizedBase.replace(/\/(v1beta|v1)(\/models)?$/i, '');
-        const targetUrl = `${cleanGeminiBase}/v1beta/models?key=${encodeURIComponent(apiKey || '')}`;
+        const targetUrl = `${cleanGeminiBase}/v1beta/models?key=${encodeURIComponent(effectiveApiKey)}`;
         const upstreamRes = await fetchWithTimeout(
           targetUrl,
           {
             method: 'GET',
-            headers: { Accept: 'application/json', 'User-Agent': 'curl/8.7.1' },
+            headers: { Accept: 'application/json', 'User-Agent': 'aistudio-build' },
           },
           20000
         );
@@ -354,7 +884,7 @@ async function startServer() {
         return `${base}/models`;
       };
 
-      const headers = buildHeaders(providerId || 'custom_proxy', apiKey || '', 'bearer');
+      const headers = buildHeaders(providerId || 'custom_proxy', effectiveApiKey, 'bearer');
       let upstreamRes = await fetchWithTimeout(buildModelsEndpoint(normalizedBase), { method: 'GET', headers }, 20000);
 
       if (

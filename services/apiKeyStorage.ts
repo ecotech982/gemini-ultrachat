@@ -3,7 +3,6 @@
  * locally in the browser's localStorage, plus deployment-safe relay & direct fallback.
  */
 
-import { GoogleGenAI } from "@google/genai";
 import { ApiSettings, ProviderConfig, ProviderId } from "../types";
 import {
   PROVIDERS,
@@ -20,20 +19,52 @@ const SETTINGS_STORAGE_KEY = 'ai_provider_settings_v1';
 const LEGACY_GEMINI_KEY = 'gemini_local_api_key';
 const EVENT_NAME = 'ai_provider_settings_changed';
 
+let serverGeminiKeyAvailable = false;
+let serverStatusChecked = false;
+let serverStatusPromise: Promise<boolean> | null = null;
+
 const dispatchSettingsEvent = () => {
-  window.dispatchEvent(new CustomEvent(EVENT_NAME));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(EVENT_NAME));
+  }
 };
 
 /**
- * Retrieve the built-in environment API key for Google Gemini if configured.
+ * Check with the server whether a built-in GEMINI_API_KEY environment variable is configured.
+ * The key itself always stays on the server.
  */
-export const getEnvApiKey = (): string | null => {
-  const envKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
-  if (!envKey || envKey === 'PLACEHOLDER_API_KEY' || envKey.trim().length === 0) {
-    return null;
-  }
-  return envKey.trim();
+export const refreshServerGeminiStatus = async (): Promise<boolean> => {
+  if (serverStatusPromise) return serverStatusPromise;
+  serverStatusPromise = (async () => {
+    try {
+      const res = await fetch('/api/gemini/status', { method: 'GET' });
+      if (res.ok && !res.headers.get('content-type')?.includes('text/html')) {
+        const data = await res.json().catch(() => ({}));
+        const nextVal = Boolean(data?.hasServerKey);
+        const changed = nextVal !== serverGeminiKeyAvailable || !serverStatusChecked;
+        serverGeminiKeyAvailable = nextVal;
+        serverStatusChecked = true;
+        if (changed) dispatchSettingsEvent();
+        return serverGeminiKeyAvailable;
+      }
+    } catch {
+      // ignore network error during startup check
+    } finally {
+      serverStatusPromise = null;
+    }
+    serverStatusChecked = true;
+    return serverGeminiKeyAvailable;
+  })();
+  return serverStatusPromise;
 };
+
+export const hasServerGeminiKey = (): boolean => {
+  return serverGeminiKeyAvailable;
+};
+
+if (typeof window !== 'undefined') {
+  void refreshServerGeminiStatus();
+}
 
 /**
  * Read complete multi-provider settings from localStorage with legacy migration.
@@ -177,11 +208,8 @@ export const getActiveProviderConfig = (): {
     return { providerId, config, effectiveApiKey: localKey, source: 'local' };
   }
 
-  if (providerId === 'google_gemini') {
-    const envKey = getEnvApiKey();
-    if (envKey) {
-      return { providerId, config, effectiveApiKey: envKey, source: 'env' };
-    }
+  if (providerId === 'google_gemini' && serverGeminiKeyAvailable) {
+    return { providerId, config, effectiveApiKey: null, source: 'env' };
   }
 
   return { providerId, config, effectiveApiKey: null, source: 'none' };
@@ -211,11 +239,14 @@ export const getApiKeySource = (): 'local' | 'env' | 'none' => {
 };
 
 export const hasConfiguredApiKey = (): boolean => {
-  const { providerId, config, effectiveApiKey } = getActiveProviderConfig();
+  const { providerId, config, source } = getActiveProviderConfig();
   if (providerId === 'custom_proxy') {
     return Boolean(normalizeBaseUrl(config.baseUrl) && config.model.trim());
   }
-  return effectiveApiKey !== null;
+  if (providerId === 'google_gemini') {
+    return source === 'local' || source === 'env';
+  }
+  return source === 'local';
 };
 
 export const maskApiKey = (key: string): string => {
@@ -228,6 +259,9 @@ export const subscribeToApiKeyChanges = (callback: () => void): (() => void) => 
   const handler = () => callback();
   window.addEventListener(EVENT_NAME, handler);
   window.addEventListener('storage', handler);
+  if (!serverStatusChecked) {
+    void refreshServerGeminiStatus();
+  }
   return () => {
     window.removeEventListener(EVENT_NAME, handler);
     window.removeEventListener('storage', handler);
@@ -399,18 +433,27 @@ export const callOpenAiChatWithFallback = async (params: {
       }
     }
 
+    let activePayload = { ...payload };
+
+    // Retry without plugins if model rejects it
+    if ((res.status === 400 || res.status === 422) && activePayload.plugins !== undefined) {
+      delete activePayload.plugins;
+      const retry = await doPost(activeUrl, activePayload);
+      res = retry.res;
+      parsed = retry.parsed;
+    }
+
     // Retry without max_tokens if model rejects it (e.g. o1/o3/reasoning)
-    if (res.status === 400 && payload.max_tokens !== undefined) {
-      const cloned = { ...payload };
-      delete cloned.max_tokens;
-      const retry = await doPost(activeUrl, cloned);
+    if (res.status === 400 && activePayload.max_tokens !== undefined) {
+      delete activePayload.max_tokens;
+      const retry = await doPost(activeUrl, activePayload);
       res = retry.res;
       parsed = retry.parsed;
     }
 
     // Retry bounded max_tokens if OpenRouter returns 402
-    if (res.status === 402 && payload.max_tokens === undefined) {
-      const retry = await doPost(activeUrl, { ...payload, max_tokens: 1024 });
+    if (res.status === 402 && activePayload.max_tokens === undefined) {
+      const retry = await doPost(activeUrl, { ...activePayload, max_tokens: 1024 });
       res = retry.res;
       parsed = retry.parsed;
     }
@@ -422,7 +465,7 @@ export const callOpenAiChatWithFallback = async (params: {
     };
   };
 
-  if (isLocalhostUrl(normalizedBase)) {
+  if (isLocalhostUrl(normalizedBase) && providerId !== 'google_gemini') {
     return callDirect();
   }
 
@@ -448,9 +491,24 @@ export const callOpenAiChatWithFallback = async (params: {
       };
     }
 
+    if (providerId === 'google_gemini') {
+      return {
+        ok: false,
+        status: 502,
+        data: { error: { message: 'Server relay Gemini tidak tersedia.' } },
+      };
+    }
+
     // Static hosting fallback (Express relay not present)
     return await callDirect();
   } catch {
+    if (providerId === 'google_gemini') {
+      return {
+        ok: false,
+        status: 502,
+        data: { error: { message: 'Gagal menghubungi server relay Gemini.' } },
+      };
+    }
     return await callDirect();
   }
 };
@@ -464,12 +522,21 @@ export const fetchAvailableModels = async (
 ): Promise<{ success: boolean; models: string[]; message?: string }> => {
   const meta = PROVIDERS[providerId];
   const baseUrl = normalizeBaseUrl(config.baseUrl || meta.defaultBaseUrl);
-  const apiKey = (config.apiKey || '').trim() || (providerId === 'google_gemini' ? getEnvApiKey() || '' : '');
+  const apiKey = (config.apiKey || '').trim();
 
   if (!baseUrl) {
     return { success: false, models: [], message: 'Base URL wajib diisi terlebih dahulu.' };
   }
-  if (providerId !== 'custom_proxy' && !apiKey) {
+
+  if (providerId === 'google_gemini' && !apiKey && !serverGeminiKeyAvailable) {
+    await refreshServerGeminiStatus();
+  }
+
+  if (
+    providerId !== 'custom_proxy' &&
+    !apiKey &&
+    !(providerId === 'google_gemini' && serverGeminiKeyAvailable)
+  ) {
     return { success: false, models: [], message: 'API Key wajib diisi untuk memuat daftar model.' };
   }
 
@@ -478,18 +545,14 @@ export const fetchAvailableModels = async (
 
   const callDirectModels = async () => {
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (!useGeminiNative && apiKey) {
+    if (apiKey) {
       headers['Authorization'] = `Bearer ${apiKey}`;
     }
 
-    let targetUrl = useGeminiNative
-      ? `${baseUrl.replace(/\/(v1beta|v1)(\/models)?$/i, '')}/v1beta/models?key=${encodeURIComponent(apiKey)}`
-      : buildModelsUrl(baseUrl);
-
+    const targetUrl = buildModelsUrl(baseUrl);
     let res = await fetch(targetUrl, { method: 'GET', headers });
 
     if (
-      !useGeminiNative &&
       res.status === 404 &&
       !baseUrl.toLowerCase().includes('/v1') &&
       !baseUrl.toLowerCase().endsWith('/models')
@@ -502,16 +565,10 @@ export const fetchAvailableModels = async (
       return { success: false, models: [] as string[], message: extractProviderErrorMessage(parsed.data, res.status) };
     }
 
-    const rawList: any[] = useGeminiNative
-      ? parsed.data?.models || []
-      : parsed.data?.data || parsed.data?.models || (Array.isArray(parsed.data) ? parsed.data : []);
+    const rawList: any[] =
+      parsed.data?.data || parsed.data?.models || (Array.isArray(parsed.data) ? parsed.data : []);
 
     const models = rawList
-      .filter((m) =>
-        useGeminiNative && Array.isArray(m?.supportedGenerationMethods)
-          ? m.supportedGenerationMethods.includes('generateContent')
-          : true
-      )
       .map((m) => String(typeof m === 'string' ? m : m?.id || m?.name || '').replace(/^models\//, ''))
       .filter(Boolean);
 
@@ -523,7 +580,7 @@ export const fetchAvailableModels = async (
   };
 
   try {
-    if (isLocalhostUrl(baseUrl)) {
+    if (isLocalhostUrl(baseUrl) && providerId !== 'google_gemini') {
       return await callDirectModels();
     }
 
@@ -540,6 +597,9 @@ export const fetchAvailableModels = async (
 
     const parsed = await safeParseResponse(res);
     if (!isValidRelayResponse(res, parsed)) {
+      if (providerId === 'google_gemini') {
+        return { success: false, models: [], message: 'Server relay Gemini tidak tersedia.' };
+      }
       return await callDirectModels();
     }
 
@@ -553,14 +613,24 @@ export const fetchAvailableModels = async (
       models,
       message: models.length > 0 ? `${models.length} model ditemukan.` : 'Daftar model kosong dari provider.',
     };
-  } catch {
-    try {
-      return await callDirectModels();
-    } catch (err: any) {
+  } catch (err: any) {
+    if (providerId === 'google_gemini') {
       return {
         success: false,
         models: [],
         message: extractProviderErrorMessage(err?.message ? { message: err.message } : err, err?.status),
+      };
+    }
+    try {
+      return await callDirectModels();
+    } catch (directErr: any) {
+      return {
+        success: false,
+        models: [],
+        message: extractProviderErrorMessage(
+          directErr?.message ? { message: directErr.message } : directErr,
+          directErr?.status
+        ),
       };
     }
   }
@@ -576,8 +646,7 @@ export const testProviderConnection = async (
   const meta = PROVIDERS[providerId];
   const baseUrl = normalizeBaseUrl(config.baseUrl || meta.defaultBaseUrl);
   const model = (config.model || meta.defaultModel).trim();
-  const apiKey =
-    (config.apiKey || '').trim() || (providerId === 'google_gemini' ? getEnvApiKey() || '' : '');
+  const apiKey = (config.apiKey || '').trim();
 
   if (!baseUrl) {
     return { success: false, message: 'Base URL tidak boleh kosong.' };
@@ -585,7 +654,16 @@ export const testProviderConnection = async (
   if (!model) {
     return { success: false, message: 'Nama Model AI Chat tidak boleh kosong.' };
   }
-  if (providerId !== 'custom_proxy' && !apiKey) {
+
+  if (providerId === 'google_gemini' && !apiKey && !serverGeminiKeyAvailable) {
+    await refreshServerGeminiStatus();
+  }
+
+  if (
+    providerId !== 'custom_proxy' &&
+    !apiKey &&
+    !(providerId === 'google_gemini' && serverGeminiKeyAvailable)
+  ) {
     return { success: false, message: 'API Key tidak boleh kosong.' };
   }
   if (apiKey === 'PLACEHOLDER_API_KEY') {
@@ -598,82 +676,29 @@ export const testProviderConnection = async (
   try {
     if (useGeminiNative) {
       const cleanGeminiBase = baseUrl.replace(/\/(v1beta|v1)(\/models)?$/i, '');
-      const isOfficialGoogle =
-        !cleanGeminiBase ||
-        cleanGeminiBase === 'https://generativelanguage.googleapis.com' ||
-        cleanGeminiBase.startsWith('https://generativelanguage.googleapis.com/');
-
       const cleanModel = model.replace(/^models\//, '');
 
-      const testViaGeminiRelay = async () => {
-        const res = await fetch('/api/proxy/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            providerId,
-            baseUrl: cleanGeminiBase || 'https://generativelanguage.googleapis.com',
-            apiKey,
-            style: 'gemini',
-            payload: {
-              model: cleanModel,
-              contents: [{ role: 'user', parts: [{ text: 'Ping test. Balas hanya dengan kata: OK' }] }],
-            },
-          }),
-        });
-        const parsed = await safeParseResponse(res);
-        if (!isValidRelayResponse(res, parsed)) {
-          throw new Error('Relay server tidak tersedia.');
-        }
-        if (!res.ok) {
-          return { success: false, message: extractProviderErrorMessage(parsed.data, res.status) };
-        }
-        return {
-          success: true,
-          message: `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
+      const res = await fetch('/api/gemini/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: cleanGeminiBase || 'https://generativelanguage.googleapis.com',
           model: cleanModel,
-        };
+          apiKey,
+        }),
+      });
+      const parsed = await safeParseResponse(res);
+      if (!isValidRelayResponse(res, parsed)) {
+        return { success: false, message: 'Server Gemini tidak dapat dijangkau.' };
+      }
+      if (!res.ok) {
+        return { success: false, message: extractProviderErrorMessage(parsed.data, res.status) };
+      }
+      return {
+        success: true,
+        message: parsed.data?.message || `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
+        model: parsed.data?.model || cleanModel,
       };
-
-      if (isOfficialGoogle || isLocalhostUrl(cleanGeminiBase)) {
-        try {
-          const ai = new GoogleGenAI(
-            isOfficialGoogle
-              ? { apiKey }
-              : { apiKey, httpOptions: { baseUrl: cleanGeminiBase } }
-          );
-          await ai.models.generateContent({
-            model: cleanModel,
-            contents: 'Ping test. Balas hanya dengan kata: OK',
-          });
-          return {
-            success: true,
-            message: `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
-            model: cleanModel,
-          };
-        } catch (sdkErr: any) {
-          const msg = String(sdkErr?.message || '');
-          if (!isLocalhostUrl(cleanGeminiBase) && (/failed to fetch|networkerror|cors/i.test(msg) || sdkErr?.name === 'TypeError')) {
-            return await testViaGeminiRelay();
-          }
-          throw sdkErr;
-        }
-      }
-
-      // Custom Gemini reverse proxy URL -> try relay first, fallback to SDK
-      try {
-        return await testViaGeminiRelay();
-      } catch {
-        const ai = new GoogleGenAI({ apiKey, httpOptions: { baseUrl: cleanGeminiBase } });
-        await ai.models.generateContent({
-          model: cleanModel,
-          contents: 'Ping test. Balas hanya dengan kata: OK',
-        });
-        return {
-          success: true,
-          message: `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
-          model: cleanModel,
-        };
-      }
     }
 
     // OpenAI-compatible providers (OpenRouter, Sumopod, NaraRouter, Maia Router, Custom Proxy, or Gemini /openai)
