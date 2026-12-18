@@ -16,6 +16,8 @@ import {
   callOpenAiChatWithFallback,
   hasServerGeminiKey,
   refreshServerGeminiStatus,
+  safeParseResponse,
+  isValidRelayResponse,
 } from "./apiKeyStorage";
 import {
   PROVIDERS,
@@ -210,6 +212,19 @@ const extractOpenAiCompatibleText = (data: any): string => {
   return '';
 };
 
+const appendReferencesIntoAnswerText = (
+  text: string,
+  groundingUrls?: { uri: string; title: string }[]
+): string => {
+  if (!groundingUrls || groundingUrls.length === 0) return text;
+  const missing = groundingUrls.filter((link) => !text.includes(link.uri));
+  if (missing.length === 0) return text;
+  const refLines = missing
+    .map((link, idx) => `${idx + 1}. [${link.title}](${link.uri})`)
+    .join('\n');
+  return `${text.trimEnd()}\n\n**Sumber Referensi:**\n${refLines}`;
+};
+
 const runNativeGemini = async (
   prompt: string,
   mode: ChatMode,
@@ -221,39 +236,110 @@ const runNativeGemini = async (
   const cleanBase = normalizeBaseUrl(baseUrl).replace(/\/(v1beta|v1)(\/models)?$/i, '');
   const cleanModel = modelName.replace(/^models\//, '');
 
-  const res = await fetch('/api/gemini/generate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      prompt,
-      mode,
-      history,
-      model: cleanModel,
-      baseUrl: cleanBase || 'https://generativelanguage.googleapis.com',
-      apiKey,
-    }),
-  });
+  try {
+    const res = await fetch('/api/gemini/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt,
+        mode,
+        history,
+        model: cleanModel,
+        baseUrl: cleanBase || 'https://generativelanguage.googleapis.com',
+        apiKey,
+      }),
+    });
 
-  if (res.headers.get('content-type')?.includes('text/html')) {
-    throw new Error('Server API Google Gemini tidak tersedia.');
+    const parsed = await safeParseResponse(res);
+    if (isValidRelayResponse(res, parsed)) {
+      const data = parsed.data || {};
+      if (!res.ok) {
+        throw new Error(extractProviderErrorMessage(data, res.status));
+      }
+
+      const rawText = data?.text || 'Maaf, model tidak mengembalikan teks jawaban.';
+      const groundingUrls =
+        Array.isArray(data?.groundingUrls) && data.groundingUrls.length > 0
+          ? data.groundingUrls
+          : extractReferenceUrls(data, rawText, mode === 'search');
+      const text =
+        mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
+
+      return {
+        text,
+        groundingUrls,
+        providerId: 'google_gemini',
+        modelUsed: data?.modelUsed || cleanModel,
+      };
+    }
+  } catch (err: any) {
+    // Re-throw genuine API / provider errors; only fall back on transport failure reaching Express
+    if (err instanceof Error && !/failed to fetch|networkerror|load failed/i.test(err.message)) {
+      throw err;
+    }
   }
 
-  const data = await res.json().catch(() => ({}));
+  if (!apiKey) {
+    throw new Error(
+      'Server backend Gemini tidak dapat dijangkau. Masukkan API Key Google Gemini Anda di Settings API atau pastikan server backend (server.ts) aktif.'
+    );
+  }
+
+  // Static hosting fallback when Express backend is absent and user provided their own API Key
+  const targetBase = cleanBase || 'https://generativelanguage.googleapis.com';
+  const systemInstruction = getSystemInstructionForMode(mode, true);
+  const contents = history
+    .filter((h) => h.content && h.content.trim().length > 0)
+    .map((h) => ({
+      role: h.role === 'user' ? 'user' : 'model',
+      parts: [{ text: h.content }],
+    }));
+  contents.push({ role: 'user', parts: [{ text: prompt }] });
+
+  const executeDirectRest = async (useSearchTool: boolean) => {
+    const bodyPayload: Record<string, any> = {
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents,
+    };
+    if (useSearchTool && mode === 'search') {
+      bodyPayload.tools = [{ google_search: {} }];
+    }
+
+    const res = await fetch(
+      `${targetBase}/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(bodyPayload),
+      }
+    );
+    const parsed = await safeParseResponse(res);
+    return { res, parsed };
+  };
+
+  let { res, parsed } = await executeDirectRest(mode === 'search');
+  if (!res.ok && res.status === 400 && mode === 'search') {
+    const retry = await executeDirectRest(false);
+    res = retry.res;
+    parsed = retry.parsed;
+  }
+
   if (!res.ok) {
-    throw new Error(extractProviderErrorMessage(data, res.status));
+    throw new Error(extractProviderErrorMessage(parsed.data, res.status));
   }
 
-  const text = data?.text || 'Maaf, model tidak mengembalikan teks jawaban.';
-  const groundingUrls =
-    Array.isArray(data?.groundingUrls) && data.groundingUrls.length > 0
-      ? data.groundingUrls
-      : extractReferenceUrls(data, text, mode === 'search');
+  const rawText = extractOpenAiCompatibleText(parsed.data) || 'Maaf, model tidak mengembalikan teks jawaban.';
+  const groundingUrls = extractReferenceUrls(parsed.data, rawText, mode === 'search');
+  const text = mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
 
   return {
     text,
     groundingUrls,
     providerId: 'google_gemini',
-    modelUsed: data?.modelUsed || cleanModel,
+    modelUsed: cleanModel,
   };
 };
 
@@ -300,14 +386,15 @@ const runOpenAiCompatible = async (
     throw new Error(extractProviderErrorMessage(data, status));
   }
 
-  const text = extractOpenAiCompatibleText(data);
-  if (!text) {
+  const rawText = extractOpenAiCompatibleText(data);
+  if (!rawText) {
     throw new Error(
       `Provider ${PROVIDERS[providerId].name} merespons sukses tetapi tidak mengembalikan teks jawaban pada model "${modelName}".`
     );
   }
 
-  const groundingUrls = extractReferenceUrls(data, text, mode === 'search');
+  const groundingUrls = extractReferenceUrls(data, rawText, mode === 'search');
+  const text = mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
 
   return {
     text,

@@ -309,7 +309,7 @@ export const extractProviderErrorMessage = (data: any, status?: number): string 
 /**
  * Safely parse JSON or SSE response on client side.
  */
-const safeParseResponse = async (res: globalThis.Response) => {
+export const safeParseResponse = async (res: globalThis.Response) => {
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const text = await res.text();
   if (!text) return { isJson: false, isHtml: false, data: null as any, text: '' };
@@ -365,14 +365,20 @@ const safeParseResponse = async (res: globalThis.Response) => {
 };
 
 /**
- * Determine if `/api/proxy/*` response genuinely came from our Express backend
+ * Determine if `/api/*` response genuinely came from our Express backend
  * (vs static CDN/SPA fallback serving index.html or 404/405).
  */
-const isValidRelayResponse = (res: globalThis.Response, parsed: { isJson: boolean; isHtml: boolean; data: any }) => {
+export const isValidRelayResponse = (
+  res: globalThis.Response,
+  parsed: { isJson: boolean; isHtml: boolean; data: any }
+) => {
   if (res.headers.get('x-proxy-relay') === '1') return true;
   if (parsed.isHtml) return false;
   if (res.status === 404 || res.status === 405 || res.status === 501) {
-    return Boolean(parsed.isJson && (parsed.data?.error || parsed.data?.choices || parsed.data?.models));
+    return Boolean(
+      parsed.isJson &&
+        (parsed.data?.error || parsed.data?.choices || parsed.data?.models || parsed.data?.success)
+    );
   }
   return parsed.isJson;
 };
@@ -491,22 +497,32 @@ export const callOpenAiChatWithFallback = async (params: {
       };
     }
 
-    if (providerId === 'google_gemini') {
+    if (providerId === 'google_gemini' && !apiKey.trim()) {
       return {
         ok: false,
         status: 502,
-        data: { error: { message: 'Server relay Gemini tidak tersedia.' } },
+        data: {
+          error: {
+            message:
+              'Server relay Gemini tidak tersedia. Masukkan API Key Google Gemini di Settings API atau pastikan server backend aktif.',
+          },
+        },
       };
     }
 
-    // Static hosting fallback (Express relay not present)
+    // Static hosting fallback (Express relay not present; uses user-supplied API Key)
     return await callDirect();
   } catch {
-    if (providerId === 'google_gemini') {
+    if (providerId === 'google_gemini' && !apiKey.trim()) {
       return {
         ok: false,
         status: 502,
-        data: { error: { message: 'Gagal menghubungi server relay Gemini.' } },
+        data: {
+          error: {
+            message:
+              'Gagal menghubungi server relay Gemini. Masukkan API Key Google Gemini di Settings API atau pastikan server backend aktif.',
+          },
+        },
       };
     }
     return await callDirect();
@@ -579,6 +595,36 @@ export const fetchAvailableModels = async (
     };
   };
 
+  const callDirectGeminiModels = async () => {
+    const cleanGeminiBase = baseUrl.replace(/\/(v1beta|v1)(\/models)?$/i, '') || 'https://generativelanguage.googleapis.com';
+    const res = await fetch(`${cleanGeminiBase}/v1beta/models?key=${encodeURIComponent(apiKey)}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    const parsed = await safeParseResponse(res);
+    if (!res.ok) {
+      return {
+        success: false,
+        models: [] as string[],
+        message: extractProviderErrorMessage(parsed.data, res.status),
+      };
+    }
+    const rawModels: any[] = Array.isArray(parsed.data?.models) ? parsed.data.models : [];
+    const models = rawModels
+      .filter((m) =>
+        Array.isArray(m.supportedGenerationMethods)
+          ? m.supportedGenerationMethods.includes('generateContent')
+          : true
+      )
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter(Boolean);
+    return {
+      success: true,
+      models,
+      message: models.length > 0 ? `${models.length} model ditemukan.` : 'Daftar model kosong dari provider.',
+    };
+  };
+
   try {
     if (isLocalhostUrl(baseUrl) && providerId !== 'google_gemini') {
       return await callDirectModels();
@@ -597,10 +643,14 @@ export const fetchAvailableModels = async (
 
     const parsed = await safeParseResponse(res);
     if (!isValidRelayResponse(res, parsed)) {
-      if (providerId === 'google_gemini') {
-        return { success: false, models: [], message: 'Server relay Gemini tidak tersedia.' };
+      if (providerId === 'google_gemini' && !apiKey) {
+        return {
+          success: false,
+          models: [],
+          message: 'Server relay Gemini tidak tersedia. Masukkan API Key Google Gemini Anda untuk memuat daftar model.',
+        };
       }
-      return await callDirectModels();
+      return useGeminiNative ? await callDirectGeminiModels() : await callDirectModels();
     }
 
     if (!res.ok) {
@@ -614,7 +664,7 @@ export const fetchAvailableModels = async (
       message: models.length > 0 ? `${models.length} model ditemukan.` : 'Daftar model kosong dari provider.',
     };
   } catch (err: any) {
-    if (providerId === 'google_gemini') {
+    if (providerId === 'google_gemini' && !apiKey) {
       return {
         success: false,
         models: [],
@@ -622,7 +672,7 @@ export const fetchAvailableModels = async (
       };
     }
     try {
-      return await callDirectModels();
+      return useGeminiNative ? await callDirectGeminiModels() : await callDirectModels();
     } catch (directErr: any) {
       return {
         success: false,
@@ -673,31 +723,98 @@ export const testProviderConnection = async (
   const useGeminiNative =
     providerId === 'google_gemini' && !isOpenAiCompatibleGeminiUrl(baseUrl);
 
+  const testGeminiDirectRest = async (
+    cleanGeminiBase: string,
+    cleanModel: string
+  ): Promise<{ success: boolean; message: string; model?: string }> => {
+    const targetBase = cleanGeminiBase || 'https://generativelanguage.googleapis.com';
+    const body = JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: 'Ping test. Balas hanya dengan kata: OK' }] }],
+    });
+
+    let res = await fetch(
+      `${targetBase}/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body,
+      }
+    );
+
+    if (res.status === 404 && !baseUrl.toLowerCase().includes('/v1beta')) {
+      const retryV1 = await fetch(
+        `${targetBase}/v1/models/${encodeURIComponent(cleanModel)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body,
+        }
+      );
+      if (retryV1.ok || retryV1.status !== 404) {
+        res = retryV1;
+      }
+    }
+
+    const parsed = await safeParseResponse(res);
+    if (!res.ok) {
+      return {
+        success: false,
+        message: extractProviderErrorMessage(parsed.data, res.status),
+      };
+    }
+
+    return {
+      success: true,
+      message: `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
+      model: cleanModel,
+    };
+  };
+
   try {
     if (useGeminiNative) {
       const cleanGeminiBase = baseUrl.replace(/\/(v1beta|v1)(\/models)?$/i, '');
       const cleanModel = model.replace(/^models\//, '');
 
-      const res = await fetch('/api/gemini/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          baseUrl: cleanGeminiBase || 'https://generativelanguage.googleapis.com',
-          model: cleanModel,
-          apiKey,
-        }),
-      });
-      const parsed = await safeParseResponse(res);
-      if (!isValidRelayResponse(res, parsed)) {
-        return { success: false, message: 'Server Gemini tidak dapat dijangkau.' };
+      try {
+        const res = await fetch('/api/gemini/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            baseUrl: cleanGeminiBase || 'https://generativelanguage.googleapis.com',
+            model: cleanModel,
+            apiKey,
+          }),
+        });
+        const parsed = await safeParseResponse(res);
+
+        if (isValidRelayResponse(res, parsed)) {
+          if (!res.ok) {
+            return { success: false, message: extractProviderErrorMessage(parsed.data, res.status) };
+          }
+          return {
+            success: true,
+            message: parsed.data?.message || `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
+            model: parsed.data?.model || cleanModel,
+          };
+        }
+      } catch {
+        // Express backend unreachable; fall through to direct user-key check if available
       }
-      if (!res.ok) {
-        return { success: false, message: extractProviderErrorMessage(parsed.data, res.status) };
+
+      if (apiKey) {
+        return await testGeminiDirectRest(cleanGeminiBase, cleanModel);
       }
+
       return {
-        success: true,
-        message: parsed.data?.message || `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
-        model: parsed.data?.model || cleanModel,
+        success: false,
+        message:
+          'Server backend Gemini tidak dapat dijangkau. Masukkan API Key Google Gemini Anda di kolom API Key atau pastikan server backend aktif.',
       };
     }
 

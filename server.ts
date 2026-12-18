@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
 import fs from 'fs';
 import path from 'path';
@@ -87,11 +87,49 @@ const cleanExtractedUrl = (raw: string): string | null => {
   }
 };
 
-const extractGeminiGroundingUrls = (
+const resolveGroundingRedirect = async (uri: string): Promise<string> => {
+  if (!uri.includes('vertexaisearch.cloud.google.com/grounding-api-redirect')) {
+    return uri;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const resp = await fetch(uri, {
+      method: 'HEAD',
+      redirect: 'manual',
+      signal: controller.signal,
+      headers: { 'User-Agent': 'aistudio-build' },
+    });
+    const loc = resp.headers.get('location');
+    if (loc) {
+      const cleaned = cleanExtractedUrl(loc);
+      if (cleaned) return cleaned;
+    }
+    if (resp.status === 405 || resp.status === 501) {
+      const followResp = await fetch(uri, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: { 'User-Agent': 'aistudio-build' },
+      });
+      const finalUrl = cleanExtractedUrl(followResp.url);
+      if (finalUrl && !finalUrl.includes('vertexaisearch.cloud.google.com')) {
+        return finalUrl;
+      }
+    }
+  } catch {
+    // Keep original URI if redirect resolution fails or times out
+  } finally {
+    clearTimeout(timer);
+  }
+  return uri;
+};
+
+const extractGeminiGroundingUrls = async (
   candidate: any,
   text: string,
   includeTextFallback: boolean
-): { uri: string; title: string }[] | undefined => {
+): Promise<{ uri: string; title: string }[] | undefined> => {
   const results: { uri: string; title: string }[] = [];
   const seenUris = new Set<string>();
 
@@ -144,7 +182,49 @@ const extractGeminiGroundingUrls = (
     }
   }
 
-  return results.length > 0 ? results : undefined;
+  if (results.length === 0) return undefined;
+
+  const resolved = await Promise.all(
+    results.map(async (item) => {
+      const resolvedUri = await resolveGroundingRedirect(item.uri);
+      let title = item.title;
+      if (
+        title.includes('vertexaisearch.cloud.google.com') ||
+        title === 'Referensi Terkait'
+      ) {
+        try {
+          title = new URL(resolvedUri).hostname.replace(/^www\./, '');
+        } catch {
+          // keep title
+        }
+      }
+      return { uri: resolvedUri, title };
+    })
+  );
+
+  // Deduplicate after redirect resolution
+  const deduped: { uri: string; title: string }[] = [];
+  const finalSeen = new Set<string>();
+  for (const item of resolved) {
+    if (finalSeen.has(item.uri)) continue;
+    finalSeen.add(item.uri);
+    deduped.push(item);
+  }
+
+  return deduped.length > 0 ? deduped : undefined;
+};
+
+const appendReferencesIntoAnswerText = (
+  text: string,
+  groundingUrls?: { uri: string; title: string }[]
+): string => {
+  if (!groundingUrls || groundingUrls.length === 0) return text;
+  const missing = groundingUrls.filter((link) => !text.includes(link.uri));
+  if (missing.length === 0) return text;
+  const refLines = missing
+    .map((link, idx) => `${idx + 1}. [${link.title}](${link.uri})`)
+    .join('\n');
+  return `${text.trimEnd()}\n\n**Sumber Referensi:**\n${refLines}`;
 };
 
 const normalizeBaseUrl = (rawUrl: string): string => {
@@ -278,8 +358,41 @@ const fetchWithTimeout = async (url: string, options: RequestInit, timeoutMs = 9
   }
 };
 
+const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err: any = new Error(timeoutMessage);
+          err.status = 504;
+          err.name = 'AbortError';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
 async function startServer() {
   const app = express();
+
+  // Ensure /api/* routes handle CORS/preflight cleanly and always advertise relay header
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Proxy-Relay', '1');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -349,18 +462,24 @@ async function startServer() {
           config.tools = [{ googleSearch: {} }];
         }
 
-        const response: GenerateContentResponse = await ai.models.generateContent({
-          model: targetModel,
-          contents: contents as any,
-          config: config as any,
-        });
+        const response: GenerateContentResponse = await withTimeout(
+          ai.models.generateContent({
+            model: targetModel,
+            contents: contents as any,
+            config: config as any,
+          }),
+          90000,
+          'Permintaan ke Google Gemini melebihi batas waktu (90 detik).'
+        );
 
-        const text = response.text || 'Maaf, model tidak mengembalikan teks jawaban.';
-        const groundingUrls = extractGeminiGroundingUrls(
+        const rawText = response.text || 'Maaf, model tidak mengembalikan teks jawaban.';
+        const groundingUrls = await extractGeminiGroundingUrls(
           response.candidates?.[0],
-          text,
+          rawText,
           mode === 'search'
         );
+        const text =
+          mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
 
         return {
           text,
@@ -464,10 +583,14 @@ async function startServer() {
 
       const cleanModel = (model || 'gemini-2.5-flash').trim().replace(/^models\//, '');
       const ai = createServerGeminiClient(effectiveKey, baseUrl);
-      await ai.models.generateContent({
-        model: cleanModel,
-        contents: 'Ping test. Balas hanya dengan kata: OK',
-      });
+      await withTimeout(
+        ai.models.generateContent({
+          model: cleanModel,
+          contents: 'Ping test. Balas hanya dengan kata: OK',
+        }),
+        25000,
+        'Uji koneksi ke Google Gemini melebihi batas waktu (25 detik). Periksa Base URL atau jaringan.'
+      );
 
       res.json({
         success: true,
@@ -734,6 +857,24 @@ async function startServer() {
         error: { message: err?.message || 'Gagal memuat daftar model dari provider.' },
       });
     }
+  });
+
+  // Never let unknown /api/* routes or body-parser errors fall through to HTML responses
+  app.use('/api', (_req: Request, res: Response) => {
+    res.setHeader('X-Proxy-Relay', '1');
+    res.status(404).json({ error: { message: 'Endpoint API tidak ditemukan.' } });
+  });
+
+  app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      res.setHeader('X-Proxy-Relay', '1');
+      const status = typeof err?.status === 'number' ? err.status : 400;
+      res.status(status).json({
+        error: { message: err?.message || 'Terjadi kesalahan pada server API.' },
+      });
+      return;
+    }
+    next(err);
   });
 
   if (!isProd) {
