@@ -257,19 +257,6 @@ const runNativeGemini = async (
   };
 };
 
-const appendReferencesIntoAnswerText = (
-  answerText: string,
-  links?: { uri: string; title: string }[]
-): string => {
-  if (!links || links.length === 0) return answerText;
-  const hasInlineLinks = /https?:\/\/[^\s<>()[\]"']+/i.test(answerText);
-  if (hasInlineLinks) return answerText;
-  const formattedRefs = links
-    .map((link, idx) => `${idx + 1}. [${link.title}](${link.uri})`)
-    .join('\n');
-  return `${answerText.trim()}\n\nSumber Referensi Website:\n\n${formattedRefs}`;
-};
-
 const runOpenAiCompatible = async (
   providerId: ProviderId,
   prompt: string,
@@ -279,33 +266,7 @@ const runOpenAiCompatible = async (
   modelName: string,
   apiKey: string
 ): Promise<ChatExecutionResult> => {
-  let systemInstruction = getSystemInstructionForMode(mode, false);
-  let liveSearchRefs: { uri: string; title: string; snippet?: string }[] = [];
-
-  if (mode === 'search') {
-    try {
-      const searchRes = await fetch('/api/search/web', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: prompt }),
-      });
-      if (searchRes.ok && !searchRes.headers.get('content-type')?.includes('text/html')) {
-        const searchData = await searchRes.json().catch(() => ({}));
-        if (Array.isArray(searchData?.results) && searchData.results.length > 0) {
-          liveSearchRefs = searchData.results;
-          const refsContext = liveSearchRefs
-            .map(
-              (r, i) =>
-                `[${i + 1}] ${r.title}\nURL: ${r.uri}${r.snippet ? `\nRingkasan: ${r.snippet}` : ''}`
-            )
-            .join('\n\n');
-          systemInstruction += `\n\nGunakan informasi berikut dari hasil pencarian web terkini jika relevan dengan prompt pengguna, dan cantumkan link referensi website tersebut ke dalam jawaban Anda dalam format Markdown [Judul](URL):\n\n${refsContext}`;
-        }
-      }
-    } catch {
-      // ignore if search endpoint unreachable
-    }
-  }
+  const systemInstruction = getSystemInstructionForMode(mode, false);
 
   const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
     { role: 'system', content: systemInstruction },
@@ -339,30 +300,14 @@ const runOpenAiCompatible = async (
     throw new Error(extractProviderErrorMessage(data, status));
   }
 
-  let text = extractOpenAiCompatibleText(data);
+  const text = extractOpenAiCompatibleText(data);
   if (!text) {
     throw new Error(
       `Provider ${PROVIDERS[providerId].name} merespons sukses tetapi tidak mengembalikan teks jawaban pada model "${modelName}".`
     );
   }
 
-  let groundingUrls = extractReferenceUrls(data, text, mode === 'search');
-
-  if (mode === 'search' && liveSearchRefs.length > 0) {
-    const merged: { uri: string; title: string }[] = [...(groundingUrls || [])];
-    const seen = new Set(merged.map((m) => m.uri));
-    for (const ref of liveSearchRefs) {
-      if (!seen.has(ref.uri)) {
-        seen.add(ref.uri);
-        merged.push({ uri: ref.uri, title: ref.title });
-      }
-    }
-    groundingUrls = merged.length > 0 ? merged : undefined;
-  }
-
-  if (mode === 'search' && groundingUrls && groundingUrls.length > 0) {
-    text = appendReferencesIntoAnswerText(text, groundingUrls);
-  }
+  const groundingUrls = extractReferenceUrls(data, text, mode === 'search');
 
   return {
     text,

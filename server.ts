@@ -87,156 +87,12 @@ const cleanExtractedUrl = (raw: string): string | null => {
   }
 };
 
-const decodeXmlEntities = (str: string): string =>
-  str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .trim();
-
-const resolveGroundingRedirect = async (uri: string): Promise<string> => {
-  if (!uri.includes('vertexaisearch.cloud.google.com/grounding-api-redirect/')) {
-    return uri;
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1800);
-  try {
-    const res = await fetch(uri, {
-      method: 'HEAD',
-      redirect: 'manual',
-      signal: controller.signal,
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    const loc = res.headers.get('location');
-    if (loc && /^https?:\/\//i.test(loc)) {
-      return loc;
-    }
-  } catch {
-    // keep original redirect URI
-  } finally {
-    clearTimeout(timer);
-  }
-  return uri;
-};
-
-const searchLiveWebReferences = async (
-  query: string,
-  maxResults = 5
-): Promise<{ uri: string; title: string; snippet?: string }[]> => {
-  const cleanQuery = query.trim().slice(0, 180);
-  if (!cleanQuery) return [];
-
-  const results: { uri: string; title: string; snippet?: string }[] = [];
-  const seen = new Set<string>();
-
-  const addResult = (rawUri?: string, rawTitle?: string, snippet?: string) => {
-    if (!rawUri || results.length >= maxResults) return;
-    const valid = cleanExtractedUrl(decodeXmlEntities(rawUri));
-    if (!valid || seen.has(valid)) return;
-    seen.add(valid);
-    let host = 'Referensi Web';
-    try {
-      host = new URL(valid).hostname.replace(/^www\./, '');
-    } catch {
-      // ignore
-    }
-    results.push({
-      uri: valid,
-      title: decodeXmlEntities(rawTitle || '') || host,
-      snippet: snippet ? decodeXmlEntities(snippet) : undefined,
-    });
-  };
-
-  const fetchGNews = async (hl: string, gl: string, ceid: string) => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
-    try {
-      const url = `https://news.google.com/rss/search?q=${encodeURIComponent(cleanQuery)}&hl=${hl}&gl=${gl}&ceid=${ceid}`;
-      const res = await fetch(url, {
-        signal: controller.signal,
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-      });
-      if (!res.ok) return;
-      const xml = await res.text();
-      const items = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
-      for (const item of items.slice(0, maxResults)) {
-        const title = (item.match(/<title>([\s\S]*?)<\/title>/) || [])[1];
-        const link = (item.match(/<link>([\s\S]*?)<\/link>/) || [])[1];
-        const pubDate = (item.match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1];
-        addResult(link, title, pubDate ? `Dipublikasikan: ${pubDate}` : undefined);
-      }
-    } catch {
-      // ignore search timeout/error
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-
-  const fetchWiki = async (lang: 'id' | 'en') => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    try {
-      const keywords = cleanQuery
-        .toLowerCase()
-        .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
-        .split(/\s+/)
-        .filter((w) => w.length >= 3 && !['yang', 'dan', 'untuk', 'dari', 'apa', 'itu', 'adalah', 'jelaskan', 'tentang', 'terbaru', 'minggu', 'hari', 'ini', 'dengan', 'bagaimana'].includes(w));
-      const searchQ = keywords.length > 0 ? keywords.slice(0, 5).join(' ') : cleanQuery;
-      const url = `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(searchQ)}&srlimit=3&format=json`;
-      const res = await fetch(url, {
-        signal: controller.signal,
-        headers: { 'User-Agent': 'aistudio-build/1.0' },
-      });
-      if (!res.ok) return;
-      const data: any = await res.json();
-      const hits: any[] = Array.isArray(data?.query?.search) ? data.query.search : [];
-      for (const hit of hits) {
-        if (!hit?.title) continue;
-        const snippetText = String(hit.snippet || '').replace(/<[^>]+>/g, '');
-        const lowerTitleAndSnippet = `${hit.title} ${snippetText}`.toLowerCase();
-        const matchesKeyword =
-          keywords.length === 0 || keywords.some((k) => lowerTitleAndSnippet.includes(k));
-        if (!matchesKeyword) continue;
-        const pageUrl = `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(String(hit.title).replace(/ /g, '_'))}`;
-        addResult(pageUrl, `${hit.title} - Wikipedia`, snippetText);
-      }
-    } catch {
-      // ignore
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-
-  await Promise.all([fetchGNews('id', 'ID', 'ID:id'), fetchWiki('id')]);
-  if (results.length < 2) {
-    await Promise.all([fetchGNews('en', 'US', 'US:en'), fetchWiki('en')]);
-  }
-
-  return results.slice(0, maxResults);
-};
-
-const appendReferencesIntoAnswerText = (
-  answerText: string,
-  links?: { uri: string; title: string }[]
-): string => {
-  if (!links || links.length === 0) return answerText;
-  const hasInlineLinks = /https?:\/\/[^\s<>()[\]"']+/i.test(answerText);
-  if (hasInlineLinks) return answerText;
-  const formattedRefs = links
-    .map((link, idx) => `${idx + 1}. [${link.title}](${link.uri})`)
-    .join('\n');
-  return `${answerText.trim()}\n\nSumber Referensi Website:\n\n${formattedRefs}`;
-};
-
-const extractGeminiGroundingUrls = async (
+const extractGeminiGroundingUrls = (
   candidate: any,
   text: string,
   includeTextFallback: boolean
-): Promise<{ uri: string; title: string }[] | undefined> => {
-  const rawResults: { uri: string; title: string }[] = [];
+): { uri: string; title: string }[] | undefined => {
+  const results: { uri: string; title: string }[] = [];
   const seenUris = new Set<string>();
 
   const pushLink = (rawUri?: string, rawTitle?: string) => {
@@ -250,7 +106,7 @@ const extractGeminiGroundingUrls = async (
     } catch {
       // ignore
     }
-    rawResults.push({
+    results.push({
       uri: validUri,
       title: (rawTitle || '').trim() || fallbackHost,
     });
@@ -288,25 +144,7 @@ const extractGeminiGroundingUrls = async (
     }
   }
 
-  if (rawResults.length === 0) return undefined;
-
-  const resolved = await Promise.all(
-    rawResults.map(async (item) => ({
-      uri: await resolveGroundingRedirect(item.uri),
-      title: item.title,
-    }))
-  );
-
-  // Deduplicate after redirect resolution
-  const finalResults: { uri: string; title: string }[] = [];
-  const finalSeen = new Set<string>();
-  for (const item of resolved) {
-    if (!finalSeen.has(item.uri)) {
-      finalSeen.add(item.uri);
-      finalResults.push(item);
-    }
-  }
-  return finalResults.length > 0 ? finalResults : undefined;
+  return results.length > 0 ? results : undefined;
 };
 
 const normalizeBaseUrl = (rawUrl: string): string => {
@@ -455,20 +293,6 @@ async function startServer() {
   });
 
   /**
-   * Live Web Search endpoint for Pencarian Web mode across all providers.
-   */
-  app.post('/api/search/web', async (req: Request, res: Response) => {
-    res.setHeader('X-Proxy-Relay', '1');
-    try {
-      const { query } = req.body as { query?: string };
-      const results = await searchLiveWebReferences(query || '', 5);
-      res.json({ results });
-    } catch {
-      res.json({ results: [] });
-    }
-  });
-
-  /**
    * Server-side Google Gemini generation via @google/genai SDK.
    */
   app.post('/api/gemini/generate', async (req: Request, res: Response) => {
@@ -531,23 +355,12 @@ async function startServer() {
           config: config as any,
         });
 
-        let text = response.text || 'Maaf, model tidak mengembalikan teks jawaban.';
-        let groundingUrls = await extractGeminiGroundingUrls(
+        const text = response.text || 'Maaf, model tidak mengembalikan teks jawaban.';
+        const groundingUrls = extractGeminiGroundingUrls(
           response.candidates?.[0],
           text,
           mode === 'search'
         );
-
-        if (mode === 'search' && (!groundingUrls || groundingUrls.length === 0)) {
-          const liveRefs = await searchLiveWebReferences(trimmedPrompt, 5);
-          if (liveRefs.length > 0) {
-            groundingUrls = liveRefs.map(({ uri, title }) => ({ uri, title }));
-          }
-        }
-
-        if (mode === 'search' && groundingUrls && groundingUrls.length > 0) {
-          text = appendReferencesIntoAnswerText(text, groundingUrls);
-        }
 
         return {
           text,
