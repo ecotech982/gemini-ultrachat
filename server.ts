@@ -25,39 +25,14 @@ const getServerGeminiKey = (): string => {
   return raw;
 };
 
-const GEMINI_FALLBACK_MODELS = [
-  'gemini-helium',
-  'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
-  'gemini-2.5-flash',
-];
-
-const getGeminiCandidateModels = (requestedModel: string): string[] => {
-  const clean = (requestedModel || 'gemini-helium').trim().replace(/^models\//, '');
-  return [clean, ...GEMINI_FALLBACK_MODELS.filter((m) => m !== clean)];
-};
-
-const isGeminiAuthError = (status: number, msg: string): boolean =>
-  status === 401 ||
-  status === 403 ||
-  /API_KEY_INVALID|invalid api key|PERMISSION_DENIED|not valid/i.test(msg);
-
-const isGeminiQuotaError = (status: number, msg: string): boolean =>
-  status === 429 || /RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(msg);
-
-const isGeminiNotFoundError = (status: number, msg: string): boolean =>
-  status === 404 || /not found|not_found|is not found|no longer available/i.test(msg);
-
-const getGeminiSystemInstruction = (mode: string, allowWebSearchPrompt: boolean = true): string => {
+const getGeminiSystemInstruction = (mode: string): string => {
   const formattingGuide =
     'Gunakan struktur paragraf yang rapi, jelas, dan spasi antar baris yang nyaman dibaca. Jika memberikan daftar, gunakan penomoran angka 1, 2, 3.';
   switch (mode) {
     case 'thinking':
       return `${formattingGuide} Anda adalah ahli logika dan analisis mendalam. Uraikan langkah penalaran secara sistematis, tajam, dan koheren sebelum menarik kesimpulan.`;
     case 'search':
-      return allowWebSearchPrompt
-        ? `${formattingGuide} Anda adalah asisten pencarian web yang akurat. Jawab prompt pengguna dengan informasi terkini dan faktual berdasarkan hasil pencarian, serta sertakan tautan sumber website referensi dalam format Markdown [Judul Website](https://...) bila tersedia.`
-        : `${formattingGuide} Anda adalah asisten informasi yang akurat. Jawab pertanyaan pengguna dengan jelas dan faktual berdasarkan pengetahuan yang tersedia. Jangan membuat atau mengarang URL website palsu.`;
+      return `${formattingGuide} Anda adalah asisten pencarian web yang akurat. Jawab prompt pengguna dengan informasi terkini dan faktual berdasarkan hasil pencarian, serta sertakan tautan sumber website referensi dalam format Markdown [Judul Website](https://...) bila tersedia.`;
     case 'study':
       return `${formattingGuide} Anda adalah tutor pendidikan yang sabar dan terstruktur. Jelaskan konsep dengan bahasa yang mudah dipahami, bertahap, beserta contoh konkret.`;
     case 'research':
@@ -106,12 +81,6 @@ const cleanExtractedUrl = (raw: string): string | null => {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (parsed.hostname === 'example.com' || parsed.hostname.endsWith('.example.com')) return null;
-    if (
-      parsed.hostname === 'aistudio.google.com' &&
-      (parsed.pathname.includes('rate-limit') || parsed.pathname.includes('docs/rate-limits'))
-    ) {
-      return null;
-    }
     return parsed.toString();
   } catch {
     return null;
@@ -475,8 +444,8 @@ async function startServer() {
         return;
       }
 
-      const cleanModel = (model || 'gemini-helium').trim().replace(/^models\//, '');
-      const candidates = getGeminiCandidateModels(cleanModel);
+      const cleanModel = (model || 'gemini-2.5-flash').trim().replace(/^models\//, '');
+      const systemInstruction = getGeminiSystemInstruction(mode);
       const contents = (Array.isArray(history) ? history : [])
         .filter((h) => h && typeof h.content === 'string' && h.content.trim().length > 0)
         .map((h) => ({
@@ -488,7 +457,6 @@ async function startServer() {
       const ai = createServerGeminiClient(effectiveKey, baseUrl);
 
       const executeOnce = async (targetModel: string, useTools: boolean) => {
-        const systemInstruction = getGeminiSystemInstruction(mode, mode !== 'search' || useTools);
         const config: Record<string, unknown> = { systemInstruction };
         if (useTools && mode === 'search') {
           config.tools = [{ googleSearch: {} }];
@@ -508,12 +476,10 @@ async function startServer() {
         const groundingUrls = await extractGeminiGroundingUrls(
           response.candidates?.[0],
           rawText,
-          mode === 'search' && useTools
+          mode === 'search'
         );
         const text =
-          mode === 'search' && useTools
-            ? appendReferencesIntoAnswerText(rawText, groundingUrls)
-            : rawText;
+          mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
 
         return {
           text,
@@ -523,132 +489,65 @@ async function startServer() {
         };
       };
 
-      const isSearchMode = mode === 'search';
-      let lastStatus = 500;
-      let lastMessage = 'Gagal memproses permintaan Google Gemini.';
-      let sawQuotaError = false;
-      let sawNotFoundOnly = true;
+      try {
+        const result = await executeOnce(cleanModel, mode === 'search');
+        res.json(result);
+        return;
+      } catch (err: any) {
+        const { status, message: msg } = extractGeminiErrorMessage(err);
 
-      // Pass 1: Try candidate models with requested mode (including googleSearch when mode === 'search')
-      for (const candidateModel of candidates) {
-        try {
-          const result = await executeOnce(candidateModel, isSearchMode);
-          const notices: string[] = [];
-          if (candidateModel !== cleanModel) {
-            notices.push(`Model "${cleanModel}" sedang terkendala, otomatis beralih ke "${candidateModel}".`);
-          }
-          res.json({
-            ...result,
-            searchNotice: notices.length > 0 ? notices.join(' ') : undefined,
-          });
+        if (mode === 'search' && (status === 400 || /tool|search|grounding/i.test(msg))) {
+          const retryResult = await executeOnce(cleanModel, false);
+          res.json(retryResult);
           return;
-        } catch (err: any) {
-          const { status, message: msg } = extractGeminiErrorMessage(err);
-          lastStatus = status;
-          lastMessage = msg;
+        }
 
-          if (isGeminiAuthError(status, msg)) {
-            res.status(status === 403 ? 403 : status === 401 ? 401 : 400).json({
+        if (status === 404 || /not found|not_found|is not found/i.test(msg)) {
+          const fallbackModel =
+            cleanModel === 'gemini-2.5-flash' ? 'gemini-4-hydrogen' : 'gemini-2.5-flash';
+          try {
+            const fallbackResult = await executeOnce(fallbackModel, mode === 'search');
+            res.json(fallbackResult);
+            return;
+          } catch {
+            res.status(404).json({
               error: {
-                message:
-                  status === 403 || /PERMISSION_DENIED/i.test(msg)
-                    ? 'Akses Google Gemini ditolak (403). Pastikan API Key Anda memiliki izin aktif.'
-                    : 'Kunci API Google Gemini tidak valid. Silakan periksa kembali di menu Settings API.',
+                message: `Model "${cleanModel}" tidak ditemukan (404) pada Google Gemini. Buka menu Settings API dan klik "Muat Daftar Model" untuk memilih model yang tersedia bagi kunci Anda.`,
               },
             });
             return;
           }
+        }
 
-          if (isGeminiQuotaError(status, msg)) {
-            sawQuotaError = true;
-            sawNotFoundOnly = false;
-            continue;
-          }
-
-          if (isGeminiNotFoundError(status, msg)) {
-            continue;
-          }
-
-          sawNotFoundOnly = false;
-          // If search tool itself is rejected with 400, break to Pass 2 (no search tool)
-          if (isSearchMode && (status === 400 || /tool|search|grounding/i.test(msg))) {
-            break;
-          }
-
-          res.status(status >= 400 && status < 600 ? status : 500).json({
-            error: { message: msg || 'Gagal memproses permintaan Google Gemini.' },
+        if (status === 400 || status === 401 || /API_KEY_INVALID|not valid/i.test(msg)) {
+          res.status(status === 401 ? 401 : 400).json({
+            error: {
+              message: 'Kunci API Google Gemini tidak valid. Silakan periksa kembali di menu Settings API.',
+            },
           });
           return;
         }
-      }
-
-      // Pass 2 (Search mode fallback): If googleSearch grounding hit 429/400 across all candidates,
-      // retry without googleSearch tool so user still receives a helpful answer without fabricated links.
-      if (isSearchMode) {
-        for (const candidateModel of candidates) {
-          try {
-            const result = await executeOnce(candidateModel, false);
-            const reason = sawQuotaError
-              ? 'Kuota Google Search grounding sedang dibatasi (429)'
-              : 'Fitur Google Search grounding tidak tersedia untuk model/kunci ini';
-            const switchNote =
-              candidateModel !== cleanModel
-                ? ` dan model dialihkan dari "${cleanModel}" ke "${candidateModel}"`
-                : '';
-            res.json({
-              ...result,
-              groundingUrls: undefined,
-              searchNotice: `${reason}${switchNote}. Jawaban ini dihasilkan tanpa pencarian web langsung.`,
-            });
-            return;
-          } catch (err: any) {
-            const { status, message: msg } = extractGeminiErrorMessage(err);
-            lastStatus = status;
-            lastMessage = msg;
-            if (isGeminiAuthError(status, msg)) {
-              res.status(status === 403 ? 403 : 401).json({
-                error: {
-                  message:
-                    status === 403
-                      ? 'Akses Google Gemini ditolak (403). Pastikan API Key Anda memiliki izin aktif.'
-                      : 'Kunci API Google Gemini tidak valid. Silakan periksa kembali di menu Settings API.',
-                },
-              });
-              return;
-            }
-            if (isGeminiQuotaError(status, msg)) {
-              sawQuotaError = true;
-              continue;
-            }
-            if (isGeminiNotFoundError(status, msg)) {
-              continue;
-            }
-          }
+        if (status === 403 || /PERMISSION_DENIED/i.test(msg)) {
+          res.status(403).json({
+            error: {
+              message: 'Akses Google Gemini ditolak (403). Pastikan API Key Anda memiliki izin aktif.',
+            },
+          });
+          return;
         }
-      }
+        if (status === 429 || /RESOURCE_EXHAUSTED/i.test(msg)) {
+          res.status(429).json({
+            error: {
+              message: 'Batas kuota Google Gemini tercapai (429). Coba lagi beberapa saat atau gunakan model/provider lain.',
+            },
+          });
+          return;
+        }
 
-      if (sawQuotaError || isGeminiQuotaError(lastStatus, lastMessage)) {
-        res.status(429).json({
-          error: {
-            message:
-              'Batas kuota / rate limit Google Gemini tercapai (429) pada semua model yang dicoba. Tunggu beberapa saat, periksa kuota akun Google AI Studio Anda, atau beralih ke provider lain (OpenRouter / Sumopod / NaraRouter / Maia Router) di menu Settings API.',
-          },
+        res.status(status >= 400 && status < 600 ? status : 500).json({
+          error: { message: msg || 'Gagal memproses permintaan Google Gemini.' },
         });
-        return;
       }
-
-      if (sawNotFoundOnly || isGeminiNotFoundError(lastStatus, lastMessage)) {
-        res.status(404).json({
-          error: {
-            message: `Model "${cleanModel}" tidak ditemukan (404) pada Google Gemini. Buka menu Settings API dan klik "Muat Daftar Model" untuk memilih model yang tersedia bagi kunci Anda.`,
-          },
-        });
-        return;
-      }
-
-      res.status(lastStatus >= 400 && lastStatus < 600 ? lastStatus : 500).json({
-        error: { message: lastMessage || 'Gagal memproses permintaan Google Gemini.' },
-      });
     } catch (err: any) {
       res.status(502).json({
         error: { message: err?.message || 'Gagal menghubungi layanan Google Gemini.' },
@@ -682,77 +581,21 @@ async function startServer() {
         }
       }
 
-      const cleanModel = (model || 'gemini-helium').trim().replace(/^models\//, '');
-      const candidates = getGeminiCandidateModels(cleanModel);
+      const cleanModel = (model || 'gemini-2.5-flash').trim().replace(/^models\//, '');
       const ai = createServerGeminiClient(effectiveKey, baseUrl);
+      await withTimeout(
+        ai.models.generateContent({
+          model: cleanModel,
+          contents: 'Ping test. Balas hanya dengan kata: OK',
+        }),
+        25000,
+        'Uji koneksi ke Google Gemini melebihi batas waktu (25 detik). Periksa Base URL atau jaringan.'
+      );
 
-      let lastStatus = 502;
-      let lastMessage = 'Gagal menghubungi Google Gemini.';
-      let sawQuotaError = false;
-
-      for (const candidateModel of candidates) {
-        try {
-          await withTimeout(
-            ai.models.generateContent({
-              model: candidateModel,
-              contents: 'Ping test. Balas hanya dengan kata: OK',
-            }),
-            20000,
-            'Uji koneksi ke Google Gemini melebihi batas waktu (20 detik). Periksa Base URL atau jaringan.'
-          );
-
-          const switched = candidateModel !== cleanModel;
-          res.json({
-            success: true,
-            switchedFrom: switched ? cleanModel : undefined,
-            message: switched
-              ? `Model "${cleanModel}" sedang terkena batas kuota/tidak tersedia. Otomatis beralih ke "${candidateModel}" — koneksi berhasil & pengaturan siap digunakan!`
-              : 'Koneksi ke Google Gemini berhasil! Pengaturan telah siap digunakan.',
-            model: candidateModel,
-          });
-          return;
-        } catch (err: any) {
-          const { status, message } = extractGeminiErrorMessage(err);
-          lastStatus = status;
-          lastMessage = message;
-
-          if (isGeminiAuthError(status, message)) {
-            res.status(status === 403 ? 403 : 401).json({
-              error: {
-                message:
-                  status === 403 || /PERMISSION_DENIED/i.test(message)
-                    ? 'Akses Google Gemini ditolak (403). Pastikan API Key Anda memiliki izin aktif.'
-                    : 'Kunci API Google Gemini tidak valid. Silakan periksa kembali API Key Anda.',
-              },
-            });
-            return;
-          }
-
-          if (isGeminiQuotaError(status, message)) {
-            sawQuotaError = true;
-            continue;
-          }
-
-          if (isGeminiNotFoundError(status, message)) {
-            continue;
-          }
-
-          break;
-        }
-      }
-
-      if (sawQuotaError || isGeminiQuotaError(lastStatus, lastMessage)) {
-        res.status(429).json({
-          error: {
-            message:
-              'Batas kuota / rate limit Google Gemini tercapai (429) pada semua model yang dicoba. Tunggu beberapa saat, periksa kuota akun Google AI Studio Anda, atau gunakan provider lain (OpenRouter / Sumopod / NaraRouter / Maia Router).',
-          },
-        });
-        return;
-      }
-
-      res.status(lastStatus >= 400 && lastStatus < 600 ? lastStatus : 502).json({
-        error: { message: lastMessage },
+      res.json({
+        success: true,
+        message: 'Koneksi ke Google Gemini berhasil! Pengaturan telah siap digunakan.',
+        model: cleanModel,
       });
     } catch (err: any) {
       const { status, message } = extractGeminiErrorMessage(err);

@@ -150,7 +150,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, onKey
       const res = await testProviderConnection(selectedProvider, currentConfig);
       if (res.success) {
         const trimmedBase = currentConfig.baseUrl.trim() || currentMeta.defaultBaseUrl;
-        const trimmedModel = (res.model || currentConfig.model.trim() || currentMeta.defaultModel).trim();
+        const trimmedModel = currentConfig.model.trim() || currentMeta.defaultModel;
         const trimmedKey = currentConfig.apiKey.trim();
 
         const updatedSettings: ApiSettings = {
@@ -171,8 +171,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, onKey
 
         setTestResult({
           ...res,
-          model: trimmedModel,
-          message: res.message || `Koneksi ke ${currentMeta.name} berhasil! Pengaturan telah disimpan & diaktifkan.`,
+          message: `Koneksi ke ${currentMeta.name} berhasil! Pengaturan telah disimpan & diaktifkan.`,
         });
       } else {
         setTestResult(res);
