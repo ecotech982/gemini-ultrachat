@@ -280,7 +280,21 @@ export const extractProviderErrorMessage = (data: any, status?: number): string 
     data?.title ||
     '';
 
-  if (status === 401 || /invalid.*api.?key|unauthorized|incorrect api key/i.test(rawMsg)) {
+  const cfCode =
+    Number(data?.error?.upstreamStatus || data?.error_code || 0) ||
+    (status && status >= 520 && status <= 530 ? status : 0);
+
+  if (
+    data?.error?.cloudflareError ||
+    data?.cloudflare_error ||
+    cfCode >= 520 ||
+    /error code:\s*52\d|origin is unreachable/i.test(rawMsg)
+  ) {
+    if (/Server upstream/i.test(rawMsg)) return rawMsg;
+    return `Server upstream provider sedang tidak dapat dijangkau (Cloudflare Error ${cfCode || 523}). Ini adalah gangguan di sisi server provider, bukan kesalahan pengaturan Anda. Coba lagi beberapa saat atau pilih provider lain.`;
+  }
+
+  if (status === 401 || /invalid.*api.?key|unauthorized|incorrect api key|a valid api key is required/i.test(rawMsg)) {
     return `Autentikasi gagal (401): API Key tidak valid atau belum aktif. ${rawMsg ? `(${rawMsg})` : ''}`.trim();
   }
   if (status === 402 || /more credits|fewer max_tokens|insufficient.*balance|payment required/i.test(rawMsg)) {
@@ -296,6 +310,9 @@ export const extractProviderErrorMessage = (data: any, status?: number): string 
     return `Batas kuota / rate limit tercapai (429). Coba lagi beberapa saat atau ganti model/API key. ${rawMsg ? `(${rawMsg})` : ''}`.trim();
   }
   if (status && status >= 500) {
+    if (/^Server upstream |^Batas waktu|^Gagal menghubungi server/i.test(rawMsg)) {
+      return rawMsg;
+    }
     return `Server provider sedang mengalami gangguan atau tidak dapat dijangkau (HTTP ${status}). ${rawMsg ? `(${rawMsg})` : ''}`.trim();
   }
   if (/failed to fetch|networkerror|load failed/i.test(rawMsg)) {
@@ -304,6 +321,34 @@ export const extractProviderErrorMessage = (data: any, status?: number): string 
   if (rawMsg) return rawMsg;
   if (status) return `Permintaan gagal dengan status HTTP ${status}.`;
   return 'Gagal terhubung ke server provider AI.';
+};
+
+const fetchRelayWithRetry = async (url: string, init: RequestInit): Promise<globalThis.Response> => {
+  try {
+    return await fetch(url, init);
+  } catch (firstErr) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return await fetch(url, init).catch(() => {
+      throw firstErr;
+    });
+  }
+};
+
+const buildCorsRelayErrorMessage = (providerId: ProviderId, baseUrl: string): string => {
+  const meta = PROVIDERS[providerId];
+  let host = baseUrl;
+  try {
+    host = new URL(normalizeBaseUrl(baseUrl)).hostname;
+  } catch {
+    // keep raw
+  }
+  if (providerId === 'maiarouter') {
+    return `Gagal terhubung ke ${meta.name} (${host}). Endpoint ini memblokir akses langsung browser (CORS) sehingga memerlukan server backend proxy (/api/proxy/chat), dan saat ini layanan ${host} juga dapat sedang mengalami gangguan (Error 523). Pastikan website dijalankan dengan server Node.js (npm run start) atau gunakan provider lain (OpenRouter / Sumopod / NaraRouter / Google Gemini).`;
+  }
+  if (providerId === 'nararouter') {
+    return `Gagal terhubung ke ${meta.name} (${host}). Server ${host} memblokir permintaan langsung dari browser (CORS) sehingga wajib melewati server backend proxy (/api/proxy/chat). Pada deployment statis tanpa server Node.js (npm run start), browser tidak diizinkan mengakses ${host} secara langsung — jalankan dengan server backend aktif atau gunakan provider yang mendukung CORS (OpenRouter / Sumopod / Google Gemini).`;
+  }
+  return `Gagal terhubung langsung dari browser ke ${meta.name} (${host}) karena terblokir CORS/jaringan dan server proxy backend (/api/proxy/chat) tidak tersedia. Jalankan website dengan server backend (npm run start) atau periksa Base URL.`;
 };
 
 /**
@@ -471,12 +516,32 @@ export const callOpenAiChatWithFallback = async (params: {
     };
   };
 
+  const runDirectWithCorsDiagnostics = async () => {
+    try {
+      return await callDirect();
+    } catch (directErr: any) {
+      const msg = String(directErr?.message || '');
+      if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+        return {
+          ok: false,
+          status: 0,
+          data: {
+            error: {
+              message: buildCorsRelayErrorMessage(providerId, normalizedBase),
+            },
+          },
+        };
+      }
+      throw directErr;
+    }
+  };
+
   if (isLocalhostUrl(normalizedBase) && providerId !== 'google_gemini') {
-    return callDirect();
+    return runDirectWithCorsDiagnostics();
   }
 
   try {
-    const relayRes = await fetch('/api/proxy/chat', {
+    const relayRes = await fetchRelayWithRetry('/api/proxy/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -511,7 +576,7 @@ export const callOpenAiChatWithFallback = async (params: {
     }
 
     // Static hosting fallback (Express relay not present; uses user-supplied API Key)
-    return await callDirect();
+    return await runDirectWithCorsDiagnostics();
   } catch {
     if (providerId === 'google_gemini' && !apiKey.trim()) {
       return {
@@ -525,7 +590,7 @@ export const callOpenAiChatWithFallback = async (params: {
         },
       };
     }
-    return await callDirect();
+    return await runDirectWithCorsDiagnostics();
   }
 };
 
@@ -625,12 +690,35 @@ export const fetchAvailableModels = async (
     };
   };
 
+  const runDirectModelsWithCorsDiagnostics = async () => {
+    try {
+      return useGeminiNative ? await callDirectGeminiModels() : await callDirectModels();
+    } catch (directErr: any) {
+      const msg = String(directErr?.message || '');
+      if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+        return {
+          success: false,
+          models: [] as string[],
+          message: buildCorsRelayErrorMessage(providerId, baseUrl),
+        };
+      }
+      return {
+        success: false,
+        models: [] as string[],
+        message: extractProviderErrorMessage(
+          directErr?.message ? { message: directErr.message } : directErr,
+          directErr?.status
+        ),
+      };
+    }
+  };
+
   try {
     if (isLocalhostUrl(baseUrl) && providerId !== 'google_gemini') {
-      return await callDirectModels();
+      return await runDirectModelsWithCorsDiagnostics();
     }
 
-    const res = await fetch('/api/proxy/models', {
+    const res = await fetchRelayWithRetry('/api/proxy/models', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -650,7 +738,7 @@ export const fetchAvailableModels = async (
           message: 'Server relay Gemini tidak tersedia. Masukkan API Key Google Gemini Anda untuk memuat daftar model.',
         };
       }
-      return useGeminiNative ? await callDirectGeminiModels() : await callDirectModels();
+      return await runDirectModelsWithCorsDiagnostics();
     }
 
     if (!res.ok) {
@@ -671,18 +759,7 @@ export const fetchAvailableModels = async (
         message: extractProviderErrorMessage(err?.message ? { message: err.message } : err, err?.status),
       };
     }
-    try {
-      return useGeminiNative ? await callDirectGeminiModels() : await callDirectModels();
-    } catch (directErr: any) {
-      return {
-        success: false,
-        models: [],
-        message: extractProviderErrorMessage(
-          directErr?.message ? { message: directErr.message } : directErr,
-          directErr?.status
-        ),
-      };
-    }
+    return await runDirectModelsWithCorsDiagnostics();
   }
 };
 

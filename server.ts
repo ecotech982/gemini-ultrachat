@@ -358,6 +358,78 @@ const fetchWithTimeout = async (url: string, options: RequestInit, timeoutMs = 9
   }
 };
 
+const normalizeRelayStatus = (status: number): number => {
+  if (status >= 200 && status <= 499) return status;
+  if (status === 500 || status === 502 || status === 503 || status === 504) return status;
+  if (status === 521 || status === 522 || status === 523 || status === 524 || status === 530) {
+    return 503;
+  }
+  return 502;
+};
+
+const formatUpstreamErrorPayload = (
+  baseUrl: string,
+  status: number,
+  parsed: { isJson: boolean; data: any; rawText: string }
+): { httpStatus: number; body: Record<string, any> } => {
+  let host = baseUrl;
+  try {
+    host = new URL(normalizeBaseUrl(baseUrl)).hostname;
+  } catch {
+    // keep raw baseUrl
+  }
+
+  const rawText = parsed.rawText || '';
+  const cfCode = Number(parsed.data?.error_code || 0) || (status >= 520 && status <= 530 ? status : 0);
+  const isCloudflareOriginErr =
+    Boolean(parsed.data?.cloudflare_error) ||
+    cfCode >= 520 ||
+    /error code:\s*52\d|origin is unreachable|web server is down/i.test(rawText);
+
+  if (isCloudflareOriginErr) {
+    const codeLabel = cfCode || status;
+    const reason =
+      codeLabel === 523
+        ? 'Origin is unreachable — server asal provider tidak dapat dijangkau'
+        : codeLabel === 521
+          ? 'Web server is down — server provider sedang mati'
+          : codeLabel === 522 || codeLabel === 524
+            ? 'Connection timed out — server provider tidak merespons tepat waktu'
+            : 'Gangguan koneksi pada server upstream provider';
+    return {
+      httpStatus: 503,
+      body: {
+        error: {
+          message: `Server upstream ${host} sedang bermasalah (Cloudflare Error ${codeLabel}: ${reason}). Ini merupakan gangguan di sisi server provider, bukan kesalahan konfigurasi Anda. Coba lagi beberapa saat atau gunakan provider lain.`,
+          upstreamStatus: codeLabel,
+          cloudflareError: true,
+        },
+      },
+    };
+  }
+
+  if (parsed.isJson && parsed.data) {
+    return {
+      httpStatus: normalizeRelayStatus(status),
+      body: parsed.data,
+    };
+  }
+
+  const trimmed = rawText.trim();
+  const isHtml = trimmed.startsWith('<!DOCTYPE') || trimmed.startsWith('<html');
+  return {
+    httpStatus: normalizeRelayStatus(status),
+    body: {
+      error: {
+        message: isHtml
+          ? `Server ${host} mengembalikan halaman HTML error (HTTP ${status}), bukan respons JSON API. Periksa Base URL atau status layanan provider.`
+          : trimmed.slice(0, 500) || `Upstream server ${host} mengembalikan status HTTP ${status}.`,
+        upstreamStatus: status,
+      },
+    },
+  };
+};
+
 const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -645,15 +717,17 @@ async function startServer() {
         });
 
         const parsed = await parseUpstreamResponse(upstreamRes);
-        if (parsed.isJson && parsed.data) {
-          res.status(upstreamRes.status).json(parsed.data);
+        if (!upstreamRes.ok) {
+          const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
+          res.status(formatted.httpStatus).json(formatted.body);
           return;
         }
-        res.status(upstreamRes.status).json({
-          error: {
-            message: parsed.rawText?.slice(0, 500) || `HTTP ${upstreamRes.status} dari endpoint Gemini`,
-          },
-        });
+        if (parsed.isJson && parsed.data) {
+          res.status(normalizeRelayStatus(upstreamRes.status)).json(parsed.data);
+          return;
+        }
+        const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
+        res.status(formatted.httpStatus).json(formatted.body);
         return;
       }
 
@@ -732,18 +806,18 @@ async function startServer() {
       }
 
       const parsed = await parseUpstreamResponse(upstreamRes);
+      if (!upstreamRes.ok) {
+        const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
+        res.status(formatted.httpStatus).json(formatted.body);
+        return;
+      }
       if (parsed.isJson && parsed.data) {
-        res.status(upstreamRes.status).json(parsed.data);
+        res.status(normalizeRelayStatus(upstreamRes.status)).json(parsed.data);
         return;
       }
 
-      res.status(upstreamRes.status).json({
-        error: {
-          message:
-            parsed.rawText?.slice(0, 500) ||
-            `Upstream server mengembalikan status HTTP ${upstreamRes.status}.`,
-        },
-      });
+      const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
+      res.status(formatted.httpStatus).json(formatted.body);
     } catch (err: any) {
       const isAbort = err?.name === 'AbortError';
       res.status(502).json({
@@ -792,9 +866,8 @@ async function startServer() {
         );
         const parsed = await parseUpstreamResponse(upstreamRes);
         if (!upstreamRes.ok) {
-          res.status(upstreamRes.status).json(
-            parsed.data || { error: { message: parsed.rawText?.slice(0, 300) || 'Gagal memuat model Gemini.' } }
-          );
+          const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
+          res.status(formatted.httpStatus).json(formatted.body);
           return;
         }
         const rawModels: any[] = Array.isArray(parsed.data?.models) ? parsed.data.models : [];
@@ -833,9 +906,8 @@ async function startServer() {
 
       const parsed = await parseUpstreamResponse(upstreamRes);
       if (!upstreamRes.ok) {
-        res.status(upstreamRes.status).json(
-          parsed.data || { error: { message: parsed.rawText?.slice(0, 300) || `HTTP ${upstreamRes.status}` } }
-        );
+        const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
+        res.status(formatted.httpStatus).json(formatted.body);
         return;
       }
 
