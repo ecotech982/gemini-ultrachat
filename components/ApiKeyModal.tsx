@@ -421,10 +421,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, onKey
             />
             <p className="text-[11px] text-zinc-400">
               {selectedProvider === 'google_gemini'
-                ? 'Biarkan default untuk SDK Google Gemini resmi, atau masukkan endpoint proxy OpenAI-compatible (/v1).'
-                : selectedProvider === 'nararouter' || selectedProvider === 'maiarouter'
-                  ? `Endpoint kompatibel OpenAI (otomatis melewati server proxy /api/proxy/chat agar bebas blokir CORS browser).`
-                  : 'Endpoint kompatibel OpenAI (contoh: https://domain.com/v1). Akhiran /chat/completions otomatis ditangani.'}
+                ? 'Semua permintaan diteruskan via proxy server /api/chat (bebas CORS). Biarkan default untuk endpoint resmi Gemini atau masukkan proxy OpenAI-compatible (/v1).'
+                : 'Semua permintaan diteruskan via proxy server /api/chat (bebas CORS). Akhiran /chat/completions dan garis miring ganda dibersihkan otomatis.'}
             </p>
           </div>
 

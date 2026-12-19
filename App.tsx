@@ -140,10 +140,47 @@ const App: React.FC = () => {
       }
 
       const history = currentConv.messages.map(m => ({ role: m.role, content: m.content }));
-      const response = await sendAiChatMessage(content, mode, history);
-      
+      const assistantMsgId = (Date.now() + 1).toString();
+      let streamedCreated = false;
+
+      const response = await sendAiChatMessage(content, mode, history, {
+        stream: mode !== 'search',
+        onChunk: (_delta, accumulated) => {
+          if (!streamedCreated) {
+            streamedCreated = true;
+            setIsLoading(false);
+            const initialMsg: Message = {
+              id: assistantMsgId,
+              role: 'assistant',
+              content: accumulated,
+              mode,
+              timestamp: Date.now(),
+              providerId: activeProviderId,
+              modelUsed: activeModelName,
+            };
+            setConversations(prev => prev.map(c =>
+              c.id === currentId
+                ? { ...c, messages: [...c.messages, initialMsg], updatedAt: Date.now() }
+                : c
+            ));
+          } else {
+            setConversations(prev => prev.map(c =>
+              c.id === currentId
+                ? {
+                    ...c,
+                    messages: c.messages.map(m =>
+                      m.id === assistantMsgId ? { ...m, content: accumulated } : m
+                    ),
+                    updatedAt: Date.now(),
+                  }
+                : c
+            ));
+          }
+        },
+      });
+
       const assistantMsg: Message = {
-        id: (Date.now() + 1).toString(),
+        id: assistantMsgId,
         role: 'assistant',
         content: response.text,
         mode,
@@ -153,11 +190,17 @@ const App: React.FC = () => {
         modelUsed: response.modelUsed,
       };
 
-      setConversations(prev => prev.map(c => 
-        c.id === currentId 
-          ? { ...c, messages: [...c.messages, assistantMsg], updatedAt: Date.now() } 
-          : c
-      ));
+      setConversations(prev => prev.map(c => {
+        if (c.id !== currentId) return c;
+        if (streamedCreated) {
+          return {
+            ...c,
+            messages: c.messages.map(m => (m.id === assistantMsgId ? assistantMsg : m)),
+            updatedAt: Date.now(),
+          };
+        }
+        return { ...c, messages: [...c.messages, assistantMsg], updatedAt: Date.now() };
+      }));
     } catch (error: any) {
       const errorMsg: Message = {
         id: (Date.now() + 1).toString(),

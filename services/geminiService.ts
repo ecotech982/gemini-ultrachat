@@ -1,7 +1,7 @@
 /**
  * Unified Multi-Provider AI Chat Service
- * Supports:
- * 1. Google Gemini (Official SDK + Custom Base URL support + Search Grounding)
+ * Routes ALL 6 providers exclusively through internal backend proxy `POST /api/chat`:
+ * 1. Google Gemini (server-side OpenAI-compatible endpoint & @google/genai Search Grounding)
  * 2. OpenRouter
  * 3. Sumopod
  * 4. NaraRouter
@@ -13,17 +13,13 @@ import { ChatMode, ProviderId } from "../types";
 import {
   getActiveProviderConfig,
   extractProviderErrorMessage,
-  callOpenAiChatWithFallback,
+  callUnifiedChatProxy,
   hasServerGeminiKey,
   refreshServerGeminiStatus,
   safeParseResponse,
   isValidRelayResponse,
 } from "./apiKeyStorage";
-import {
-  PROVIDERS,
-  normalizeBaseUrl,
-  isOpenAiCompatibleGeminiUrl,
-} from "./providers";
+import { PROVIDERS, normalizeBaseUrl } from "./providers";
 
 export class GeminiApiKeyMissingError extends Error {
   constructor(message = "Konfigurasi API Provider belum diatur.") {
@@ -37,6 +33,11 @@ export interface ChatExecutionResult {
   groundingUrls?: { uri: string; title: string }[];
   providerId: ProviderId;
   modelUsed: string;
+}
+
+export interface SendAiChatOptions {
+  stream?: boolean;
+  onChunk?: (delta: string, accumulated: string) => void;
 }
 
 const getSystemInstructionForMode = (mode: ChatMode, isGemini: boolean): string => {
@@ -58,12 +59,25 @@ const getSystemInstructionForMode = (mode: ChatMode, isGemini: boolean): string 
   }
 };
 
+const isExcludedReferenceUrl = (url: URL): boolean => {
+  const host = url.hostname.toLowerCase();
+  const path = url.pathname.toLowerCase();
+  if (host === 'example.com' || host.endsWith('.example.com')) return true;
+  if (
+    host === 'aistudio.google.com' &&
+    (path.includes('/rate-limit') || path.includes('/docs/rate-limits'))
+  ) {
+    return true;
+  }
+  return false;
+};
+
 const cleanExtractedUrl = (raw: string): string | null => {
   const trimmed = raw.trim().replace(/[),.;:!?\]}>'"]+$/, '');
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    if (parsed.hostname === 'example.com' || parsed.hostname.endsWith('.example.com')) return null;
+    if (isExcludedReferenceUrl(parsed)) return null;
     return parsed.toString();
   } catch {
     return null;
@@ -94,6 +108,13 @@ const extractReferenceUrls = (
       title: (rawTitle || '').trim() || fallbackHost,
     });
   };
+
+  // 0. Server-resolved groundingUrls from /api/chat
+  if (Array.isArray(data?.groundingUrls)) {
+    for (const item of data.groundingUrls) {
+      if (item?.uri) pushLink(item.uri, item.title);
+    }
+  }
 
   // 1. OpenAI / OpenRouter message annotations (url_citation)
   const annotations = data?.choices?.[0]?.message?.annotations;
@@ -132,7 +153,7 @@ const extractReferenceUrls = (
     }
   }
 
-  // 4. Gemini groundingMetadata chunks if gateway forwarded Gemini payload
+  // 4. Gemini groundingMetadata chunks if forwarded
   const chunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks;
   if (Array.isArray(chunks)) {
     for (const c of chunks) {
@@ -160,7 +181,7 @@ const extractReferenceUrls = (
 };
 
 /**
- * Extract assistant text from diverse OpenAI/Anthropic/Gemini proxy response payloads.
+ * Extract assistant text from unified OpenAI-compatible (and fallback Gemini/Anthropic) payloads.
  */
 const extractOpenAiCompatibleText = (data: any): string => {
   const choice = data?.choices?.[0];
@@ -177,12 +198,8 @@ const extractOpenAiCompatibleText = (data: any): string => {
       }
 
       const reasoning = msg.reasoning_content || msg.reasoning || '';
-      if (mainText.trim()) {
-        return mainText;
-      }
-      if (typeof reasoning === 'string' && reasoning.trim()) {
-        return reasoning;
-      }
+      if (mainText.trim()) return mainText;
+      if (typeof reasoning === 'string' && reasoning.trim()) return reasoning;
     }
 
     if (typeof choice.text === 'string' && choice.text.trim()) {
@@ -225,193 +242,90 @@ const appendReferencesIntoAnswerText = (
   return `${text.trimEnd()}\n\n**Sumber Referensi:**\n${refLines}`;
 };
 
-const runNativeGemini = async (
-  prompt: string,
-  mode: ChatMode,
-  history: { role: 'user' | 'assistant'; content: string }[],
-  apiKey: string,
-  baseUrl: string,
-  modelName: string
-): Promise<ChatExecutionResult> => {
-  const cleanBase = normalizeBaseUrl(baseUrl).replace(/\/(v1beta|v1)(\/models)?$/i, '');
-  const cleanModel = modelName.replace(/^models\//, '');
+const readSseStream = async (
+  res: globalThis.Response,
+  fallbackModel: string,
+  onChunk?: (delta: string, accumulated: string) => void
+): Promise<{ text: string; modelUsed: string; annotations: any[]; citations: any[] }> => {
+  if (!res.body) {
+    throw new Error('Stream respons dari server kosong.');
+  }
 
-  try {
-    const res = await fetch('/api/gemini/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        prompt,
-        mode,
-        history,
-        model: cleanModel,
-        baseUrl: cleanBase || 'https://generativelanguage.googleapis.com',
-        apiKey,
-      }),
-    });
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let accumulated = '';
+  let modelUsed = fallbackModel;
+  const annotations: any[] = [];
+  const citations: any[] = [];
 
-    const parsed = await safeParseResponse(res);
-    if (isValidRelayResponse(res, parsed)) {
-      const data = parsed.data || {};
-      if (!res.ok) {
-        throw new Error(extractProviderErrorMessage(data, res.status));
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('data:')) return;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+
+    try {
+      const chunk = JSON.parse(dataStr);
+      if (chunk?.error?.message) {
+        throw new Error(extractProviderErrorMessage(chunk, chunk?.error?.status || 500));
+      }
+      if (chunk?.model) modelUsed = String(chunk.model);
+      const deltaObj = chunk?.choices?.[0]?.delta;
+      const deltaContent =
+        typeof deltaObj?.content === 'string'
+          ? deltaObj.content
+          : typeof chunk?.choices?.[0]?.message?.content === 'string'
+            ? chunk.choices[0].message.content
+            : typeof chunk?.choices?.[0]?.text === 'string'
+              ? chunk.choices[0].text
+              : '';
+
+      if (Array.isArray(deltaObj?.annotations)) {
+        annotations.push(...deltaObj.annotations);
+      }
+      if (Array.isArray(chunk?.citations)) {
+        citations.push(...chunk.citations);
       }
 
-      const rawText = data?.text || 'Maaf, model tidak mengembalikan teks jawaban.';
-      const groundingUrls =
-        Array.isArray(data?.groundingUrls) && data.groundingUrls.length > 0
-          ? data.groundingUrls
-          : extractReferenceUrls(data, rawText, mode === 'search');
-      const text =
-        mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
-
-      return {
-        text,
-        groundingUrls,
-        providerId: 'google_gemini',
-        modelUsed: data?.modelUsed || cleanModel,
-      };
-    }
-  } catch (err: any) {
-    // Re-throw genuine API / provider errors; only fall back on transport failure reaching Express
-    if (err instanceof Error && !/failed to fetch|networkerror|load failed/i.test(err.message)) {
-      throw err;
-    }
-  }
-
-  if (!apiKey) {
-    throw new Error(
-      'Server backend Gemini tidak dapat dijangkau. Masukkan API Key Google Gemini Anda di Settings API atau pastikan server backend (server.ts) aktif.'
-    );
-  }
-
-  // Static hosting fallback when Express backend is absent and user provided their own API Key
-  const targetBase = cleanBase || 'https://generativelanguage.googleapis.com';
-  const systemInstruction = getSystemInstructionForMode(mode, true);
-  const contents = history
-    .filter((h) => h.content && h.content.trim().length > 0)
-    .map((h) => ({
-      role: h.role === 'user' ? 'user' : 'model',
-      parts: [{ text: h.content }],
-    }));
-  contents.push({ role: 'user', parts: [{ text: prompt }] });
-
-  const executeDirectRest = async (useSearchTool: boolean) => {
-    const bodyPayload: Record<string, any> = {
-      systemInstruction: { parts: [{ text: systemInstruction }] },
-      contents,
-    };
-    if (useSearchTool && mode === 'search') {
-      bodyPayload.tools = [{ google_search: {} }];
-    }
-
-    const res = await fetch(
-      `${targetBase}/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify(bodyPayload),
+      if (deltaContent) {
+        accumulated += deltaContent;
+        onChunk?.(deltaContent, accumulated);
       }
-    );
-    const parsed = await safeParseResponse(res);
-    return { res, parsed };
+    } catch (err) {
+      if (err instanceof Error && !err.message.includes('JSON')) {
+        throw err;
+      }
+    }
   };
 
-  let { res, parsed } = await executeDirectRest(mode === 'search');
-  if (!res.ok && res.status === 400 && mode === 'search') {
-    const retry = await executeDirectRest(false);
-    res = retry.res;
-    parsed = retry.parsed;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      processLine(line);
+    }
   }
 
-  if (!res.ok) {
-    throw new Error(extractProviderErrorMessage(parsed.data, res.status));
+  if (buffer.trim()) {
+    processLine(buffer);
   }
 
-  const rawText = extractOpenAiCompatibleText(parsed.data) || 'Maaf, model tidak mengembalikan teks jawaban.';
-  const groundingUrls = extractReferenceUrls(parsed.data, rawText, mode === 'search');
-  const text = mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
-
-  return {
-    text,
-    groundingUrls,
-    providerId: 'google_gemini',
-    modelUsed: cleanModel,
-  };
-};
-
-const runOpenAiCompatible = async (
-  providerId: ProviderId,
-  prompt: string,
-  mode: ChatMode,
-  history: { role: 'user' | 'assistant'; content: string }[],
-  baseUrl: string,
-  modelName: string,
-  apiKey: string
-): Promise<ChatExecutionResult> => {
-  const systemInstruction = getSystemInstructionForMode(mode, false);
-
-  const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
-    { role: 'system', content: systemInstruction },
-    ...history
-      .filter((h) => h.content && h.content.trim().length > 0)
-      .map((h) => ({
-        role: h.role,
-        content: h.content,
-      })),
-    { role: 'user', content: prompt },
-  ];
-
-  const payload: Record<string, any> = {
-    model: modelName,
-    messages,
-    stream: false,
-  };
-
-  if (mode === 'search' && providerId === 'openrouter') {
-    payload.plugins = [{ id: 'web', max_results: 5 }];
-  }
-
-  const { ok, status, data } = await callOpenAiChatWithFallback({
-    providerId,
-    baseUrl,
-    apiKey,
-    payload,
-  });
-
-  if (!ok) {
-    throw new Error(extractProviderErrorMessage(data, status));
-  }
-
-  const rawText = extractOpenAiCompatibleText(data);
-  if (!rawText) {
-    throw new Error(
-      `Provider ${PROVIDERS[providerId].name} merespons sukses tetapi tidak mengembalikan teks jawaban pada model "${modelName}".`
-    );
-  }
-
-  const groundingUrls = extractReferenceUrls(data, rawText, mode === 'search');
-  const text = mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
-
-  return {
-    text,
-    groundingUrls,
-    providerId,
-    modelUsed: data?.model || modelName,
-  };
+  return { text: accumulated, modelUsed, annotations, citations };
 };
 
 /**
  * Send a chat message using whichever AI Provider (of the 6 supported providers)
- * is currently active in local Settings.
+ * is currently active in local Settings, routed exclusively through `POST /api/chat`.
  */
 export const sendAiChatMessage = async (
   prompt: string,
   mode: ChatMode,
-  history: { role: 'user' | 'assistant'; content: string }[]
+  history: { role: 'user' | 'assistant'; content: string }[],
+  options?: SendAiChatOptions
 ): Promise<ChatExecutionResult> => {
   const { providerId, config, effectiveApiKey } = getActiveProviderConfig();
   const meta = PROVIDERS[providerId];
@@ -445,14 +359,94 @@ export const sendAiChatMessage = async (
     );
   }
 
-  const useGeminiNative =
-    providerId === 'google_gemini' && !isOpenAiCompatibleGeminiUrl(baseUrl);
+  const isGemini = providerId === 'google_gemini';
+  const systemInstruction = getSystemInstructionForMode(mode, isGemini);
+  const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+    { role: 'system', content: systemInstruction },
+    ...history
+      .filter((h) => h.content && h.content.trim().length > 0)
+      .map((h) => ({
+        role: h.role,
+        content: h.content,
+      })),
+    { role: 'user', content: prompt },
+  ];
 
-  if (useGeminiNative) {
-    return runNativeGemini(prompt, mode, history, apiKey, baseUrl, modelName);
+  // Keep search mode non-streaming so server returns structured groundingUrls cleanly
+  const shouldStream = Boolean(options?.stream) && mode !== 'search';
+  const plugins =
+    mode === 'search' && providerId === 'openrouter'
+      ? [{ id: 'web', max_results: 5 }]
+      : undefined;
+
+  let res: globalThis.Response;
+  try {
+    res = await callUnifiedChatProxy({
+      providerId,
+      baseUrl,
+      apiKey,
+      model: modelName,
+      messages,
+      stream: shouldStream,
+      mode,
+      plugins,
+    });
+  } catch (err: any) {
+    throw new Error(extractProviderErrorMessage(err?.message ? { message: err.message } : err, 502));
   }
 
-  return runOpenAiCompatible(providerId, prompt, mode, history, baseUrl, modelName, apiKey);
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+  // Stream SSE directly via ReadableStream when server streams back
+  if (res.ok && shouldStream && contentType.includes('text/event-stream') && res.body) {
+    const streamed = await readSseStream(res, modelName, options?.onChunk);
+    if (!streamed.text.trim()) {
+      throw new Error(
+        `Provider ${meta.name} mengembalikan stream kosong pada model "${modelName}".`
+      );
+    }
+    const syntheticData = {
+      choices: [{ message: { annotations: streamed.annotations } }],
+      citations: streamed.citations,
+    };
+    const groundingUrls = extractReferenceUrls(syntheticData, streamed.text, false);
+    return {
+      text: streamed.text,
+      groundingUrls,
+      providerId,
+      modelUsed: streamed.modelUsed,
+    };
+  }
+
+  const parsed = await safeParseResponse(res);
+  if (!isValidRelayResponse(res, parsed)) {
+    throw new Error(
+      'Server proxy /api/chat tidak mengembalikan respons JSON valid. Pastikan server backend atau serverless function aktif.'
+    );
+  }
+
+  if (!res.ok) {
+    throw new Error(extractProviderErrorMessage(parsed.data, res.status));
+  }
+
+  const data = parsed.data || {};
+  const rawText = extractOpenAiCompatibleText(data);
+  if (!rawText) {
+    throw new Error(
+      `Provider ${meta.name} merespons sukses tetapi tidak mengembalikan teks jawaban pada model "${modelName}".`
+    );
+  }
+
+  const groundingUrls = extractReferenceUrls(data, rawText, mode === 'search');
+  const text =
+    mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
+
+  return {
+    text,
+    groundingUrls,
+    providerId,
+    modelUsed: data?.model || modelName,
+  };
 };
 
 /**

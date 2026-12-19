@@ -3,6 +3,7 @@ import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { handleChatRequest } from './api/chat.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -245,6 +246,42 @@ const normalizeBaseUrl = (rawUrl: string): string => {
   return trimmed;
 };
 
+const normalizeRelayStatus = (status: number): number => {
+  if (status >= 200 && status <= 499) return status;
+  if (status === 500 || status === 502 || status === 503 || status === 504) return status;
+  if (status >= 520 && status <= 530) return 503;
+  return 502;
+};
+
+const isBlockedHost = (hostname: string): boolean => {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '169.254.169.254' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.internal') ||
+    host.endsWith('.local') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:')
+  ) {
+    return true;
+  }
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+};
+
 const validateTargetUrl = (rawUrl: string): { valid: boolean; url?: URL; error?: string } => {
   try {
     const normalized = normalizeBaseUrl(rawUrl);
@@ -255,13 +292,8 @@ const validateTargetUrl = (rawUrl: string): { valid: boolean; url?: URL; error?:
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { valid: false, error: 'Base URL harus menggunakan protokol http:// atau https://.' };
     }
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === '169.254.169.254' ||
-      host === 'metadata.google.internal' ||
-      host.endsWith('.internal')
-    ) {
-      return { valid: false, error: 'Host Base URL tidak diizinkan.' };
+    if (isBlockedHost(parsed.hostname)) {
+      return { valid: false, error: 'Host Base URL lokal/privat tidak diizinkan.' };
     }
     return { valid: true, url: parsed };
   } catch {
@@ -358,78 +390,6 @@ const fetchWithTimeout = async (url: string, options: RequestInit, timeoutMs = 9
   }
 };
 
-const normalizeRelayStatus = (status: number): number => {
-  if (status >= 200 && status <= 499) return status;
-  if (status === 500 || status === 502 || status === 503 || status === 504) return status;
-  if (status === 521 || status === 522 || status === 523 || status === 524 || status === 530) {
-    return 503;
-  }
-  return 502;
-};
-
-const formatUpstreamErrorPayload = (
-  baseUrl: string,
-  status: number,
-  parsed: { isJson: boolean; data: any; rawText: string }
-): { httpStatus: number; body: Record<string, any> } => {
-  let host = baseUrl;
-  try {
-    host = new URL(normalizeBaseUrl(baseUrl)).hostname;
-  } catch {
-    // keep raw baseUrl
-  }
-
-  const rawText = parsed.rawText || '';
-  const cfCode = Number(parsed.data?.error_code || 0) || (status >= 520 && status <= 530 ? status : 0);
-  const isCloudflareOriginErr =
-    Boolean(parsed.data?.cloudflare_error) ||
-    cfCode >= 520 ||
-    /error code:\s*52\d|origin is unreachable|web server is down/i.test(rawText);
-
-  if (isCloudflareOriginErr) {
-    const codeLabel = cfCode || status;
-    const reason =
-      codeLabel === 523
-        ? 'Origin is unreachable — server asal provider tidak dapat dijangkau'
-        : codeLabel === 521
-          ? 'Web server is down — server provider sedang mati'
-          : codeLabel === 522 || codeLabel === 524
-            ? 'Connection timed out — server provider tidak merespons tepat waktu'
-            : 'Gangguan koneksi pada server upstream provider';
-    return {
-      httpStatus: 503,
-      body: {
-        error: {
-          message: `Server upstream ${host} sedang bermasalah (Cloudflare Error ${codeLabel}: ${reason}). Ini merupakan gangguan di sisi server provider, bukan kesalahan konfigurasi Anda. Coba lagi beberapa saat atau gunakan provider lain.`,
-          upstreamStatus: codeLabel,
-          cloudflareError: true,
-        },
-      },
-    };
-  }
-
-  if (parsed.isJson && parsed.data) {
-    return {
-      httpStatus: normalizeRelayStatus(status),
-      body: parsed.data,
-    };
-  }
-
-  const trimmed = rawText.trim();
-  const isHtml = trimmed.startsWith('<!DOCTYPE') || trimmed.startsWith('<html');
-  return {
-    httpStatus: normalizeRelayStatus(status),
-    body: {
-      error: {
-        message: isHtml
-          ? `Server ${host} mengembalikan halaman HTML error (HTTP ${status}), bukan respons JSON API. Periksa Base URL atau status layanan provider.`
-          : trimmed.slice(0, 500) || `Upstream server ${host} mengembalikan status HTTP ${status}.`,
-        upstreamStatus: status,
-      },
-    },
-  };
-};
-
 const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -456,10 +416,10 @@ async function startServer() {
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Proxy-Relay', '1');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method === 'OPTIONS') {
-      res.status(204).end();
+      res.status(200).end();
       return;
     }
     next();
@@ -475,6 +435,17 @@ async function startServer() {
   app.get('/api/gemini/status', (_req: Request, res: Response) => {
     res.setHeader('X-Proxy-Relay', '1');
     res.json({ hasServerKey: Boolean(getServerGeminiKey()) });
+  });
+
+  /**
+   * Unified multi-provider AI Chat Proxy endpoint (also deployable standalone on Vercel at /api/chat.ts).
+   */
+  app.options('/api/chat', (req: Request, res: Response) => {
+    void handleChatRequest(req, res);
+  });
+
+  app.post('/api/chat', (req: Request, res: Response) => {
+    void handleChatRequest(req, res);
   });
 
   /**
@@ -717,17 +688,15 @@ async function startServer() {
         });
 
         const parsed = await parseUpstreamResponse(upstreamRes);
-        if (!upstreamRes.ok) {
-          const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
-          res.status(formatted.httpStatus).json(formatted.body);
-          return;
-        }
         if (parsed.isJson && parsed.data) {
-          res.status(normalizeRelayStatus(upstreamRes.status)).json(parsed.data);
+          res.status(upstreamRes.status).json(parsed.data);
           return;
         }
-        const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
-        res.status(formatted.httpStatus).json(formatted.body);
+        res.status(upstreamRes.status).json({
+          error: {
+            message: parsed.rawText?.slice(0, 500) || `HTTP ${upstreamRes.status} dari endpoint Gemini`,
+          },
+        });
         return;
       }
 
@@ -806,18 +775,18 @@ async function startServer() {
       }
 
       const parsed = await parseUpstreamResponse(upstreamRes);
-      if (!upstreamRes.ok) {
-        const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
-        res.status(formatted.httpStatus).json(formatted.body);
-        return;
-      }
       if (parsed.isJson && parsed.data) {
-        res.status(normalizeRelayStatus(upstreamRes.status)).json(parsed.data);
+        res.status(upstreamRes.status).json(parsed.data);
         return;
       }
 
-      const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
-      res.status(formatted.httpStatus).json(formatted.body);
+      res.status(upstreamRes.status).json({
+        error: {
+          message:
+            parsed.rawText?.slice(0, 500) ||
+            `Upstream server mengembalikan status HTTP ${upstreamRes.status}.`,
+        },
+      });
     } catch (err: any) {
       const isAbort = err?.name === 'AbortError';
       res.status(502).json({
@@ -866,8 +835,9 @@ async function startServer() {
         );
         const parsed = await parseUpstreamResponse(upstreamRes);
         if (!upstreamRes.ok) {
-          const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
-          res.status(formatted.httpStatus).json(formatted.body);
+          res.status(upstreamRes.status).json(
+            parsed.data || { error: { message: parsed.rawText?.slice(0, 300) || 'Gagal memuat model Gemini.' } }
+          );
           return;
         }
         const rawModels: any[] = Array.isArray(parsed.data?.models) ? parsed.data.models : [];
@@ -906,8 +876,32 @@ async function startServer() {
 
       const parsed = await parseUpstreamResponse(upstreamRes);
       if (!upstreamRes.ok) {
-        const formatted = formatUpstreamErrorPayload(normalizedBase, upstreamRes.status, parsed);
-        res.status(formatted.httpStatus).json(formatted.body);
+        const cfCode = Number(parsed.data?.error_code || 0) || (upstreamRes.status >= 520 && upstreamRes.status <= 530 ? upstreamRes.status : 0);
+        const isCfError =
+          Boolean(parsed.data?.cloudflare_error) ||
+          cfCode >= 520 ||
+          /error code:\s*52\d|origin is unreachable|web server is down/i.test(parsed.rawText || '');
+        if (isCfError) {
+          let host = normalizedBase;
+          try {
+            host = new URL(normalizedBase).hostname;
+          } catch {
+            // keep raw
+          }
+          res.status(503).json({
+            error: {
+              message: `Server upstream ${host} tidak dapat dijangkau (Cloudflare Error ${cfCode || upstreamRes.status}). Ini merupakan gangguan di sisi server provider.`,
+              status: 503,
+              upstreamStatus: cfCode || upstreamRes.status,
+              cloudflareError: true,
+            },
+          });
+          return;
+        }
+        const safeStatus = normalizeRelayStatus(upstreamRes.status);
+        res.status(safeStatus).json(
+          parsed.data || { error: { message: parsed.rawText?.slice(0, 300) || `HTTP ${upstreamRes.status}` } }
+        );
         return;
       }
 

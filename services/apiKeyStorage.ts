@@ -9,10 +9,7 @@ import {
   createDefaultApiSettings,
   createDefaultProviderConfig,
   normalizeBaseUrl,
-  isLocalhostUrl,
   isOpenAiCompatibleGeminiUrl,
-  buildChatCompletionsUrl,
-  buildModelsUrl,
 } from "./providers";
 
 const SETTINGS_STORAGE_KEY = 'ai_provider_settings_v1';
@@ -272,29 +269,35 @@ export const subscribeToApiKeyChanges = (callback: () => void): (() => void) => 
  * Helper to extract human-readable error message from provider JSON/text responses.
  */
 export const extractProviderErrorMessage = (data: any, status?: number): string => {
+  const errObj = typeof data?.error === 'object' && data?.error !== null ? data.error : null;
   const rawMsg =
-    data?.error?.message ||
+    errObj?.message ||
     (typeof data?.error === 'string' ? data.error : '') ||
     data?.message ||
     data?.detail ||
     data?.title ||
     '';
 
-  const cfCode =
-    Number(data?.error?.upstreamStatus || data?.error_code || 0) ||
-    (status && status >= 520 && status <= 530 ? status : 0);
+  const upstreamStatus = Number(errObj?.upstreamStatus || 0);
+  const isCloudflareErr =
+    Boolean(errObj?.cloudflareError) ||
+    upstreamStatus >= 520 ||
+    /cloudflare error 52\d/i.test(rawMsg);
 
-  if (
-    data?.error?.cloudflareError ||
-    data?.cloudflare_error ||
-    cfCode >= 520 ||
-    /error code:\s*52\d|origin is unreachable/i.test(rawMsg)
-  ) {
-    if (/Server upstream/i.test(rawMsg)) return rawMsg;
-    return `Server upstream provider sedang tidak dapat dijangkau (Cloudflare Error ${cfCode || 523}). Ini adalah gangguan di sisi server provider, bukan kesalahan pengaturan Anda. Coba lagi beberapa saat atau pilih provider lain.`;
+  if (isCloudflareErr) {
+    return rawMsg || `Server upstream provider tidak dapat dijangkau (Cloudflare Error ${upstreamStatus || status || 503}).`;
   }
 
-  if (status === 401 || /invalid.*api.?key|unauthorized|incorrect api key|a valid api key is required/i.test(rawMsg)) {
+  // Avoid double-wrapping messages already formatted clearly in Indonesian
+  if (
+    /^(Autentikasi gagal|Saldo\/kredit|Akses ditolak|Endpoint atau model tidak ditemukan|Batas kuota|Server upstream|Server provider|API Key untuk|Parameter "|Base URL|Format Base URL|Host Base URL|Server backend)/i.test(
+      rawMsg
+    )
+  ) {
+    return rawMsg;
+  }
+
+  if (status === 401 || /invalid.*api.?key|unauthorized|incorrect api key/i.test(rawMsg)) {
     return `Autentikasi gagal (401): API Key tidak valid atau belum aktif. ${rawMsg ? `(${rawMsg})` : ''}`.trim();
   }
   if (status === 402 || /more credits|fewer max_tokens|insufficient.*balance|payment required/i.test(rawMsg)) {
@@ -310,45 +313,14 @@ export const extractProviderErrorMessage = (data: any, status?: number): string 
     return `Batas kuota / rate limit tercapai (429). Coba lagi beberapa saat atau ganti model/API key. ${rawMsg ? `(${rawMsg})` : ''}`.trim();
   }
   if (status && status >= 500) {
-    if (/^Server upstream |^Batas waktu|^Gagal menghubungi server/i.test(rawMsg)) {
-      return rawMsg;
-    }
     return `Server provider sedang mengalami gangguan atau tidak dapat dijangkau (HTTP ${status}). ${rawMsg ? `(${rawMsg})` : ''}`.trim();
   }
   if (/failed to fetch|networkerror|load failed/i.test(rawMsg)) {
-    return 'Gagal terhubung langsung dari browser (kemungkinan terblokir CORS/jaringan). Pastikan Base URL benar atau gunakan server proxy aktif.';
+    return 'Gagal menghubungi endpoint proxy server (/api/chat). Pastikan server backend aktif dan coba lagi.';
   }
   if (rawMsg) return rawMsg;
   if (status) return `Permintaan gagal dengan status HTTP ${status}.`;
-  return 'Gagal terhubung ke server provider AI.';
-};
-
-const fetchRelayWithRetry = async (url: string, init: RequestInit): Promise<globalThis.Response> => {
-  try {
-    return await fetch(url, init);
-  } catch (firstErr) {
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    return await fetch(url, init).catch(() => {
-      throw firstErr;
-    });
-  }
-};
-
-const buildCorsRelayErrorMessage = (providerId: ProviderId, baseUrl: string): string => {
-  const meta = PROVIDERS[providerId];
-  let host = baseUrl;
-  try {
-    host = new URL(normalizeBaseUrl(baseUrl)).hostname;
-  } catch {
-    // keep raw
-  }
-  if (providerId === 'maiarouter') {
-    return `Gagal terhubung ke ${meta.name} (${host}). Endpoint ini memblokir akses langsung browser (CORS) sehingga memerlukan server backend proxy (/api/proxy/chat), dan saat ini layanan ${host} juga dapat sedang mengalami gangguan (Error 523). Pastikan website dijalankan dengan server Node.js (npm run start) atau gunakan provider lain (OpenRouter / Sumopod / NaraRouter / Google Gemini).`;
-  }
-  if (providerId === 'nararouter') {
-    return `Gagal terhubung ke ${meta.name} (${host}). Server ${host} memblokir permintaan langsung dari browser (CORS) sehingga wajib melewati server backend proxy (/api/proxy/chat). Pada deployment statis tanpa server Node.js (npm run start), browser tidak diizinkan mengakses ${host} secara langsung — jalankan dengan server backend aktif atau gunakan provider yang mendukung CORS (OpenRouter / Sumopod / Google Gemini).`;
-  }
-  return `Gagal terhubung langsung dari browser ke ${meta.name} (${host}) karena terblokir CORS/jaringan dan server proxy backend (/api/proxy/chat) tidak tersedia. Jalankan website dengan server backend (npm run start) atau periksa Base URL.`;
+  return 'Gagal terhubung ke server proxy AI (/api/chat).';
 };
 
 /**
@@ -429,11 +401,54 @@ export const isValidRelayResponse = (
 };
 
 /**
- * Shared OpenAI-compatible chat request executor with:
- * 1) Express relay (`/api/proxy/chat`) for CORS/WAF-free routing in full-stack deployments
- * 2) Automatic direct browser fallback if deployed on static hosting without Express backend
- * 3) Automatic `/v1/chat/completions` retry on 404 when Base URL omits `/v1`
- * 4) Automatic retry on `max_tokens` rejection (400) or credit bounds (402)
+ * Unified backend proxy caller that routes ALL chat requests exclusively
+ * through internal `POST /api/chat` (never calling external AI provider URLs from browser).
+ */
+export const callUnifiedChatProxy = async (params: {
+  providerId: ProviderId;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  messages: Array<{ role: string; content: string }>;
+  stream?: boolean;
+  mode?: string;
+  plugins?: unknown[];
+  max_tokens?: number;
+  temperature?: number;
+}): Promise<globalThis.Response> => {
+  const body = JSON.stringify({
+    provider: params.providerId,
+    baseUrl: normalizeBaseUrl(params.baseUrl),
+    apiKey: params.apiKey,
+    model: params.model,
+    messages: params.messages,
+    stream: Boolean(params.stream),
+    mode: params.mode || 'normal',
+    plugins: params.plugins,
+    max_tokens: params.max_tokens,
+    temperature: params.temperature,
+  });
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      });
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
+  }
+  throw lastErr;
+};
+
+/**
+ * Backward-compatible wrapper routing OpenAI-compatible requests through internal `POST /api/chat`.
  */
 export const callOpenAiChatWithFallback = async (params: {
   providerId: ProviderId;
@@ -442,160 +457,59 @@ export const callOpenAiChatWithFallback = async (params: {
   payload: Record<string, any>;
 }): Promise<{ ok: boolean; status: number; data: any }> => {
   const { providerId, baseUrl, apiKey, payload } = params;
-  const normalizedBase = normalizeBaseUrl(baseUrl);
+  try {
+    const res = await callUnifiedChatProxy({
+      providerId,
+      baseUrl,
+      apiKey,
+      model: String(payload.model || PROVIDERS[providerId].defaultModel),
+      messages: Array.isArray(payload.messages) ? payload.messages : [],
+      stream: false,
+      mode: payload.mode || 'normal',
+      plugins: Array.isArray(payload.plugins) ? payload.plugins : undefined,
+      max_tokens: typeof payload.max_tokens === 'number' ? payload.max_tokens : undefined,
+      temperature: typeof payload.temperature === 'number' ? payload.temperature : undefined,
+    });
+    const parsed = await safeParseResponse(res);
 
-  const callDirect = async () => {
-    const endpoint = buildChatCompletionsUrl(normalizedBase);
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    };
-    if (apiKey) {
-      headers['Authorization'] = `Bearer ${apiKey}`;
-    }
-    if (providerId === 'openrouter') {
-      headers['X-Title'] = 'Gemini Ultra Studio';
-    }
-
-    const doPost = async (url: string, bodyObj: Record<string, any>) => {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(bodyObj),
-      });
-      const parsed = await safeParseResponse(res);
-      return { res, parsed };
-    };
-
-    let activeUrl = endpoint;
-    let { res, parsed } = await doPost(activeUrl, payload);
-
-    // Retry with /v1/chat/completions if user omitted /v1 in Base URL
-    if (
-      res.status === 404 &&
-      !normalizedBase.toLowerCase().includes('/v1') &&
-      !normalizedBase.toLowerCase().endsWith('/chat/completions')
-    ) {
-      activeUrl = `${normalizedBase}/v1/chat/completions`;
-      const retry = await doPost(activeUrl, payload);
-      if (retry.res.status !== 404) {
-        res = retry.res;
-        parsed = retry.parsed;
-      }
-    }
-
-    let activePayload = { ...payload };
-
-    // Retry without plugins if model rejects it
-    if ((res.status === 400 || res.status === 422) && activePayload.plugins !== undefined) {
-      delete activePayload.plugins;
-      const retry = await doPost(activeUrl, activePayload);
-      res = retry.res;
-      parsed = retry.parsed;
-    }
-
-    // Retry without max_tokens if model rejects it (e.g. o1/o3/reasoning)
-    if (res.status === 400 && activePayload.max_tokens !== undefined) {
-      delete activePayload.max_tokens;
-      const retry = await doPost(activeUrl, activePayload);
-      res = retry.res;
-      parsed = retry.parsed;
-    }
-
-    // Retry bounded max_tokens if OpenRouter returns 402
-    if (res.status === 402 && activePayload.max_tokens === undefined) {
-      const retry = await doPost(activeUrl, { ...activePayload, max_tokens: 1024 });
-      res = retry.res;
-      parsed = retry.parsed;
+    if (!isValidRelayResponse(res, parsed)) {
+      return {
+        ok: false,
+        status: 502,
+        data: {
+          error: {
+            message:
+              'Endpoint backend /api/chat tidak mengembalikan respons JSON valid. Pastikan server backend atau serverless function aktif.',
+          },
+        },
+      };
     }
 
     return {
       ok: res.ok,
       status: res.status,
-      data: parsed.data || { error: { message: parsed.text?.slice(0, 400) || `HTTP ${res.status}` } },
+      data:
+        parsed.data || {
+          error: { message: parsed.text?.slice(0, 400) || `HTTP ${res.status}` },
+        },
     };
-  };
-
-  const runDirectWithCorsDiagnostics = async () => {
-    try {
-      return await callDirect();
-    } catch (directErr: any) {
-      const msg = String(directErr?.message || '');
-      if (/failed to fetch|networkerror|load failed/i.test(msg)) {
-        return {
-          ok: false,
-          status: 0,
-          data: {
-            error: {
-              message: buildCorsRelayErrorMessage(providerId, normalizedBase),
-            },
-          },
-        };
-      }
-      throw directErr;
-    }
-  };
-
-  if (isLocalhostUrl(normalizedBase) && providerId !== 'google_gemini') {
-    return runDirectWithCorsDiagnostics();
-  }
-
-  try {
-    const relayRes = await fetchRelayWithRetry('/api/proxy/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        providerId,
-        baseUrl: normalizedBase,
-        apiKey,
-        style: 'openai',
-        payload,
-      }),
-    });
-    const parsed = await safeParseResponse(relayRes);
-
-    if (isValidRelayResponse(relayRes, parsed)) {
-      return {
-        ok: relayRes.ok,
-        status: relayRes.status,
-        data: parsed.data || { error: { message: parsed.text?.slice(0, 400) || `HTTP ${relayRes.status}` } },
-      };
-    }
-
-    if (providerId === 'google_gemini' && !apiKey.trim()) {
-      return {
-        ok: false,
-        status: 502,
-        data: {
-          error: {
-            message:
-              'Server relay Gemini tidak tersedia. Masukkan API Key Google Gemini di Settings API atau pastikan server backend aktif.',
-          },
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 502,
+      data: {
+        error: {
+          message:
+            err?.message ||
+            'Gagal menghubungi endpoint proxy server (/api/chat). Pastikan server backend aktif.',
         },
-      };
-    }
-
-    // Static hosting fallback (Express relay not present; uses user-supplied API Key)
-    return await runDirectWithCorsDiagnostics();
-  } catch {
-    if (providerId === 'google_gemini' && !apiKey.trim()) {
-      return {
-        ok: false,
-        status: 502,
-        data: {
-          error: {
-            message:
-              'Gagal menghubungi server relay Gemini. Masukkan API Key Google Gemini di Settings API atau pastikan server backend aktif.',
-          },
-        },
-      };
-    }
-    return await runDirectWithCorsDiagnostics();
+      },
+    };
   }
 };
 
 /**
- * Fetch available models from any of the 6 providers.
+ * Fetch available models from any of the 6 providers exclusively via internal `/api/proxy/models`.
  */
 export const fetchAvailableModels = async (
   providerId: ProviderId,
@@ -624,101 +538,8 @@ export const fetchAvailableModels = async (
   const useGeminiNative =
     providerId === 'google_gemini' && !isOpenAiCompatibleGeminiUrl(baseUrl);
 
-  const callDirectModels = async () => {
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (apiKey) {
-      headers['Authorization'] = `Bearer ${apiKey}`;
-    }
-
-    const targetUrl = buildModelsUrl(baseUrl);
-    let res = await fetch(targetUrl, { method: 'GET', headers });
-
-    if (
-      res.status === 404 &&
-      !baseUrl.toLowerCase().includes('/v1') &&
-      !baseUrl.toLowerCase().endsWith('/models')
-    ) {
-      res = await fetch(`${baseUrl}/v1/models`, { method: 'GET', headers });
-    }
-
-    const parsed = await safeParseResponse(res);
-    if (!res.ok) {
-      return { success: false, models: [] as string[], message: extractProviderErrorMessage(parsed.data, res.status) };
-    }
-
-    const rawList: any[] =
-      parsed.data?.data || parsed.data?.models || (Array.isArray(parsed.data) ? parsed.data : []);
-
-    const models = rawList
-      .map((m) => String(typeof m === 'string' ? m : m?.id || m?.name || '').replace(/^models\//, ''))
-      .filter(Boolean);
-
-    return {
-      success: true,
-      models,
-      message: models.length > 0 ? `${models.length} model ditemukan.` : 'Daftar model kosong dari provider.',
-    };
-  };
-
-  const callDirectGeminiModels = async () => {
-    const cleanGeminiBase = baseUrl.replace(/\/(v1beta|v1)(\/models)?$/i, '') || 'https://generativelanguage.googleapis.com';
-    const res = await fetch(`${cleanGeminiBase}/v1beta/models?key=${encodeURIComponent(apiKey)}`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-    const parsed = await safeParseResponse(res);
-    if (!res.ok) {
-      return {
-        success: false,
-        models: [] as string[],
-        message: extractProviderErrorMessage(parsed.data, res.status),
-      };
-    }
-    const rawModels: any[] = Array.isArray(parsed.data?.models) ? parsed.data.models : [];
-    const models = rawModels
-      .filter((m) =>
-        Array.isArray(m.supportedGenerationMethods)
-          ? m.supportedGenerationMethods.includes('generateContent')
-          : true
-      )
-      .map((m) => String(m.name || '').replace(/^models\//, ''))
-      .filter(Boolean);
-    return {
-      success: true,
-      models,
-      message: models.length > 0 ? `${models.length} model ditemukan.` : 'Daftar model kosong dari provider.',
-    };
-  };
-
-  const runDirectModelsWithCorsDiagnostics = async () => {
-    try {
-      return useGeminiNative ? await callDirectGeminiModels() : await callDirectModels();
-    } catch (directErr: any) {
-      const msg = String(directErr?.message || '');
-      if (/failed to fetch|networkerror|load failed/i.test(msg)) {
-        return {
-          success: false,
-          models: [] as string[],
-          message: buildCorsRelayErrorMessage(providerId, baseUrl),
-        };
-      }
-      return {
-        success: false,
-        models: [] as string[],
-        message: extractProviderErrorMessage(
-          directErr?.message ? { message: directErr.message } : directErr,
-          directErr?.status
-        ),
-      };
-    }
-  };
-
   try {
-    if (isLocalhostUrl(baseUrl) && providerId !== 'google_gemini') {
-      return await runDirectModelsWithCorsDiagnostics();
-    }
-
-    const res = await fetchRelayWithRetry('/api/proxy/models', {
+    const res = await fetch('/api/proxy/models', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -731,14 +552,11 @@ export const fetchAvailableModels = async (
 
     const parsed = await safeParseResponse(res);
     if (!isValidRelayResponse(res, parsed)) {
-      if (providerId === 'google_gemini' && !apiKey) {
-        return {
-          success: false,
-          models: [],
-          message: 'Server relay Gemini tidak tersedia. Masukkan API Key Google Gemini Anda untuk memuat daftar model.',
-        };
-      }
-      return await runDirectModelsWithCorsDiagnostics();
+      return {
+        success: false,
+        models: [],
+        message: 'Server proxy /api/proxy/models tidak merespons dengan JSON valid. Pastikan server backend aktif.',
+      };
     }
 
     if (!res.ok) {
@@ -752,19 +570,16 @@ export const fetchAvailableModels = async (
       message: models.length > 0 ? `${models.length} model ditemukan.` : 'Daftar model kosong dari provider.',
     };
   } catch (err: any) {
-    if (providerId === 'google_gemini' && !apiKey) {
-      return {
-        success: false,
-        models: [],
-        message: extractProviderErrorMessage(err?.message ? { message: err.message } : err, err?.status),
-      };
-    }
-    return await runDirectModelsWithCorsDiagnostics();
+    return {
+      success: false,
+      models: [],
+      message: extractProviderErrorMessage(err?.message ? { message: err.message } : err, err?.status),
+    };
   }
 };
 
 /**
- * Test connection & credentials for any of the 6 providers.
+ * Test connection & credentials for ALL 6 providers exclusively via internal `POST /api/chat`.
  */
 export const testProviderConnection = async (
   providerId: ProviderId,
@@ -797,121 +612,32 @@ export const testProviderConnection = async (
     return { success: false, message: 'API Key masih berupa placeholder. Masukkan kunci asli Anda.' };
   }
 
-  const useGeminiNative =
-    providerId === 'google_gemini' && !isOpenAiCompatibleGeminiUrl(baseUrl);
-
-  const testGeminiDirectRest = async (
-    cleanGeminiBase: string,
-    cleanModel: string
-  ): Promise<{ success: boolean; message: string; model?: string }> => {
-    const targetBase = cleanGeminiBase || 'https://generativelanguage.googleapis.com';
-    const body = JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: 'Ping test. Balas hanya dengan kata: OK' }] }],
-    });
-
-    let res = await fetch(
-      `${targetBase}/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body,
-      }
-    );
-
-    if (res.status === 404 && !baseUrl.toLowerCase().includes('/v1beta')) {
-      const retryV1 = await fetch(
-        `${targetBase}/v1/models/${encodeURIComponent(cleanModel)}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body,
-        }
-      );
-      if (retryV1.ok || retryV1.status !== 404) {
-        res = retryV1;
-      }
-    }
-
-    const parsed = await safeParseResponse(res);
-    if (!res.ok) {
-      return {
-        success: false,
-        message: extractProviderErrorMessage(parsed.data, res.status),
-      };
-    }
-
-    return {
-      success: true,
-      message: `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
-      model: cleanModel,
-    };
-  };
-
   try {
-    if (useGeminiNative) {
-      const cleanGeminiBase = baseUrl.replace(/\/(v1beta|v1)(\/models)?$/i, '');
-      const cleanModel = model.replace(/^models\//, '');
-
-      try {
-        const res = await fetch('/api/gemini/test', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            baseUrl: cleanGeminiBase || 'https://generativelanguage.googleapis.com',
-            model: cleanModel,
-            apiKey,
-          }),
-        });
-        const parsed = await safeParseResponse(res);
-
-        if (isValidRelayResponse(res, parsed)) {
-          if (!res.ok) {
-            return { success: false, message: extractProviderErrorMessage(parsed.data, res.status) };
-          }
-          return {
-            success: true,
-            message: parsed.data?.message || `Koneksi ke ${meta.name} berhasil! Pengaturan telah siap digunakan.`,
-            model: parsed.data?.model || cleanModel,
-          };
-        }
-      } catch {
-        // Express backend unreachable; fall through to direct user-key check if available
-      }
-
-      if (apiKey) {
-        return await testGeminiDirectRest(cleanGeminiBase, cleanModel);
-      }
-
-      return {
-        success: false,
-        message:
-          'Server backend Gemini tidak dapat dijangkau. Masukkan API Key Google Gemini Anda di kolom API Key atau pastikan server backend aktif.',
-      };
-    }
-
-    // OpenAI-compatible providers (OpenRouter, Sumopod, NaraRouter, Maia Router, Custom Proxy, or Gemini /openai)
-    const { ok, status, data } = await callOpenAiChatWithFallback({
+    const res = await callUnifiedChatProxy({
       providerId,
       baseUrl,
       apiKey,
-      payload: {
-        model,
-        messages: [{ role: 'user', content: 'Ping test. Reply only with OK' }],
-        max_tokens: 32,
-        stream: false,
-      },
+      model,
+      messages: [{ role: 'user', content: 'Ping test. Reply only with OK' }],
+      stream: false,
+      max_tokens: 32,
+      mode: 'normal',
     });
 
-    if (!ok) {
-      return { success: false, message: extractProviderErrorMessage(data, status) };
+    const parsed = await safeParseResponse(res);
+    if (!isValidRelayResponse(res, parsed)) {
+      return {
+        success: false,
+        message:
+          'Endpoint backend /api/chat tidak mengembalikan respons JSON valid. Pastikan server backend atau serverless function aktif.',
+      };
     }
 
+    if (!res.ok) {
+      return { success: false, message: extractProviderErrorMessage(parsed.data, res.status) };
+    }
+
+    const data = parsed.data;
     const replyText =
       data?.choices?.[0]?.message?.content ||
       data?.choices?.[0]?.message?.reasoning_content ||
@@ -928,7 +654,7 @@ export const testProviderConnection = async (
 
     return {
       success: true,
-      message: `Koneksi ke ${meta.name} berhasil! Model siap digunakan.`,
+      message: `Koneksi ke ${meta.name} berhasil melalui /api/chat! Model siap digunakan.`,
       model: data?.model || model,
     };
   } catch (err: any) {
