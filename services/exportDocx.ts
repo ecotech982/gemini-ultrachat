@@ -1,5 +1,6 @@
 import { Document, Packer, Paragraph, TextRun, HeadingLevel, ExternalHyperlink, UnderlineType, AlignmentType, convertInchesToTwip } from 'docx';
 import { Message, Conversation } from '../types';
+import { cleanAiResponseText } from './textFormatter';
 
 /**
  * Downloads a Blob as a file with the specified filename
@@ -27,7 +28,7 @@ const sanitizeFilename = (title: string, fallback: string = 'dokumen_gemini'): s
  * Formats a single AI response content into docx paragraphs
  */
 const formatContentToParagraphs = (content: string): Paragraph[] => {
-  const lines = content.split('\n');
+  const lines = cleanAiResponseText(content).split('\n');
   const paragraphs: Paragraph[] = [];
 
   for (const rawLine of lines) {
@@ -469,12 +470,12 @@ export const formatMessageForCopy = (
   message: Message,
   includeReferences: boolean = true
 ): string => {
-  let result = message.content;
+  let result = cleanAiResponseText(message.content);
 
   if (includeReferences && message.groundingUrls && message.groundingUrls.length > 0) {
-    result += '\n\n--- Referensi & Sumber URL ---\n';
+    result += '\n\nSumber Referensi:\n';
     message.groundingUrls.forEach((link, i) => {
-      result += `${i + 1}. ${link.title}\n   ${link.uri}\n`;
+      result += `${i + 1}. ${cleanAiResponseText(link.title || 'Sumber Web')}: ${link.uri}\n`;
     });
   }
 

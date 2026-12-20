@@ -1,16 +1,16 @@
 /**
- * Service for managing multi-provider AI Settings (Base URL, Model, API Key)
- * locally in the browser's localStorage, plus deployment-safe relay & direct fallback.
+ * Multi-provider AI settings storage (Base URL, Model AI Chat, API Key)
+ * with server-side proxy execution via `/api/chat` and `/api/proxy/models`.
  */
 
-import { ApiSettings, ProviderConfig, ProviderId } from "../types";
+import { ApiSettings, ProviderConfig, ProviderId } from '../types';
 import {
   PROVIDERS,
   createDefaultApiSettings,
   createDefaultProviderConfig,
   normalizeBaseUrl,
   isOpenAiCompatibleGeminiUrl,
-} from "./providers";
+} from './providers';
 
 const SETTINGS_STORAGE_KEY = 'ai_provider_settings_v1';
 const LEGACY_GEMINI_KEY = 'gemini_local_api_key';
@@ -26,16 +26,12 @@ const dispatchSettingsEvent = () => {
   }
 };
 
-/**
- * Check with the server whether a built-in GEMINI_API_KEY environment variable is configured.
- * The key itself always stays on the server.
- */
 export const refreshServerGeminiStatus = async (): Promise<boolean> => {
   if (serverStatusPromise) return serverStatusPromise;
   serverStatusPromise = (async () => {
     try {
       const res = await fetch('/api/gemini/status', { method: 'GET' });
-      if (res.ok && !res.headers.get('content-type')?.includes('text/html')) {
+      if (res.ok && !(res.headers.get('content-type') || '').includes('text/html')) {
         const data = await res.json().catch(() => ({}));
         const nextVal = Boolean(data?.hasServerKey);
         const changed = nextVal !== serverGeminiKeyAvailable || !serverStatusChecked;
@@ -45,7 +41,7 @@ export const refreshServerGeminiStatus = async (): Promise<boolean> => {
         return serverGeminiKeyAvailable;
       }
     } catch {
-      // ignore network error during startup check
+      // ignore startup check network failure
     } finally {
       serverStatusPromise = null;
     }
@@ -55,20 +51,14 @@ export const refreshServerGeminiStatus = async (): Promise<boolean> => {
   return serverStatusPromise;
 };
 
-export const hasServerGeminiKey = (): boolean => {
-  return serverGeminiKeyAvailable;
-};
+export const hasServerGeminiKey = (): boolean => serverGeminiKeyAvailable;
 
 if (typeof window !== 'undefined') {
   void refreshServerGeminiStatus();
 }
 
-/**
- * Read complete multi-provider settings from localStorage with legacy migration.
- */
 export const getApiSettings = (): ApiSettings => {
   const defaults = createDefaultApiSettings();
-
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (raw) {
@@ -115,9 +105,6 @@ export const getApiSettings = (): ApiSettings => {
   }
 };
 
-/**
- * Save complete multi-provider settings to localStorage.
- */
 export const saveApiSettings = (settings: ApiSettings): void => {
   try {
     localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
@@ -133,9 +120,6 @@ export const saveApiSettings = (settings: ApiSettings): void => {
   }
 };
 
-/**
- * Update a single provider configuration and optionally activate it.
- */
 export const setProviderConfig = (
   providerId: ProviderId,
   config: ProviderConfig,
@@ -157,9 +141,6 @@ export const setProviderConfig = (
   return next;
 };
 
-/**
- * Switch active provider without losing stored configs.
- */
 export const setActiveProvider = (providerId: ProviderId): ApiSettings => {
   const current = getApiSettings();
   const next: ApiSettings = {
@@ -170,9 +151,6 @@ export const setActiveProvider = (providerId: ProviderId): ApiSettings => {
   return next;
 };
 
-/**
- * Reset a single provider config back to its defaults (clearing its local API key).
- */
 export const resetProviderConfig = (providerId: ProviderId): ApiSettings => {
   const current = getApiSettings();
   const next: ApiSettings = {
@@ -184,10 +162,6 @@ export const resetProviderConfig = (providerId: ProviderId): ApiSettings => {
   };
   saveApiSettings(next);
   return next;
-};
-
-export const getActiveProviderId = (): ProviderId => {
-  return getApiSettings().activeProvider;
 };
 
 export const getActiveProviderConfig = (): {
@@ -213,22 +187,7 @@ export const getActiveProviderConfig = (): {
 };
 
 export const getLocalApiKey = (): string | null => {
-  const { config } = getActiveProviderConfig();
-  return config.apiKey?.trim() || null;
-};
-
-export const setLocalApiKey = (key: string): void => {
-  const { providerId, config } = getActiveProviderConfig();
-  setProviderConfig(providerId, { ...config, apiKey: key }, true);
-};
-
-export const removeLocalApiKey = (): void => {
-  const { providerId, config } = getActiveProviderConfig();
-  setProviderConfig(providerId, { ...config, apiKey: '' }, false);
-};
-
-export const getEffectiveApiKey = (): string | null => {
-  return getActiveProviderConfig().effectiveApiKey;
+  return getActiveProviderConfig().config.apiKey?.trim() || null;
 };
 
 export const getApiKeySource = (): 'local' | 'env' | 'none' => {
@@ -265,17 +224,15 @@ export const subscribeToApiKeyChanges = (callback: () => void): (() => void) => 
   };
 };
 
-/**
- * Helper to extract human-readable error message from provider JSON/text responses.
- */
 export const extractProviderErrorMessage = (data: any, status?: number): string => {
-  const errObj = typeof data?.error === 'object' && data?.error !== null ? data.error : null;
+  const rootData = Array.isArray(data) ? data[0] : data;
+  const errObj = typeof rootData?.error === 'object' && rootData?.error !== null ? rootData.error : null;
   const rawMsg =
     errObj?.message ||
-    (typeof data?.error === 'string' ? data.error : '') ||
-    data?.message ||
-    data?.detail ||
-    data?.title ||
+    (typeof rootData?.error === 'string' ? rootData.error : '') ||
+    rootData?.message ||
+    rootData?.detail ||
+    rootData?.title ||
     '';
 
   const upstreamStatus = Number(errObj?.upstreamStatus || 0);
@@ -285,12 +242,14 @@ export const extractProviderErrorMessage = (data: any, status?: number): string 
     /cloudflare error 52\d/i.test(rawMsg);
 
   if (isCloudflareErr) {
-    return rawMsg || `Server upstream provider tidak dapat dijangkau (Cloudflare Error ${upstreamStatus || status || 503}).`;
+    return (
+      rawMsg ||
+      `Server upstream provider tidak dapat dijangkau (Cloudflare Error ${upstreamStatus || status || 503}).`
+    );
   }
 
-  // Avoid double-wrapping messages already formatted clearly in Indonesian
   if (
-    /^(Autentikasi gagal|Saldo\/kredit|Akses ditolak|Endpoint atau model tidak ditemukan|Batas kuota|Server upstream|Server provider|API Key untuk|Parameter "|Base URL|Format Base URL|Host Base URL|Server backend)/i.test(
+    /^(Autentikasi gagal|Saldo\/kredit|Akses ditolak|Endpoint atau model tidak ditemukan|Batas kuota|Server upstream|Server provider|API Key untuk|Parameter "|Base URL|Format Base URL|Host Base URL|Server backend|Server proxy)/i.test(
       rawMsg
     )
   ) {
@@ -303,7 +262,7 @@ export const extractProviderErrorMessage = (data: any, status?: number): string 
   if (status === 402 || /more credits|fewer max_tokens|insufficient.*balance|payment required/i.test(rawMsg)) {
     return `Saldo/kredit akun provider tidak mencukupi (402). ${rawMsg ? `(${rawMsg})` : ''}`.trim();
   }
-  if (status === 403 || /permission_denied|forbidden|cloudflare/i.test(rawMsg)) {
+  if (status === 403 || /permission_denied|forbidden/i.test(rawMsg)) {
     return `Akses ditolak (403): Pastikan API Key memiliki izin atau periksa Base URL. ${rawMsg ? `(${rawMsg})` : ''}`.trim();
   }
   if (status === 404) {
@@ -323,9 +282,6 @@ export const extractProviderErrorMessage = (data: any, status?: number): string 
   return 'Gagal terhubung ke server proxy AI (/api/chat).';
 };
 
-/**
- * Safely parse JSON or SSE response on client side.
- */
 export const safeParseResponse = async (res: globalThis.Response) => {
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const text = await res.text();
@@ -349,12 +305,10 @@ export const safeParseResponse = async (res: globalThis.Response) => {
     }
   }
 
-  // SSE fallback if proxy streams despite stream: false
   if (text.includes('data:')) {
-    const lines = text.split('\n');
     let assembled = '';
     let lastModel = '';
-    for (const line of lines) {
+    for (const line of text.split('\n')) {
       const l = line.trim();
       if (!l.startsWith('data:')) continue;
       const jsonStr = l.slice(5).trim();
@@ -381,10 +335,6 @@ export const safeParseResponse = async (res: globalThis.Response) => {
   return { isJson: false, isHtml: false, data: null as any, text };
 };
 
-/**
- * Determine if `/api/*` response genuinely came from our Express backend
- * (vs static CDN/SPA fallback serving index.html or 404/405).
- */
 export const isValidRelayResponse = (
   res: globalThis.Response,
   parsed: { isJson: boolean; isHtml: boolean; data: any }
@@ -400,10 +350,6 @@ export const isValidRelayResponse = (
   return parsed.isJson;
 };
 
-/**
- * Unified backend proxy caller that routes ALL chat requests exclusively
- * through internal `POST /api/chat` (never calling external AI provider URLs from browser).
- */
 export const callUnifiedChatProxy = async (params: {
   providerId: ProviderId;
   baseUrl: string;
@@ -447,70 +393,6 @@ export const callUnifiedChatProxy = async (params: {
   throw lastErr;
 };
 
-/**
- * Backward-compatible wrapper routing OpenAI-compatible requests through internal `POST /api/chat`.
- */
-export const callOpenAiChatWithFallback = async (params: {
-  providerId: ProviderId;
-  baseUrl: string;
-  apiKey: string;
-  payload: Record<string, any>;
-}): Promise<{ ok: boolean; status: number; data: any }> => {
-  const { providerId, baseUrl, apiKey, payload } = params;
-  try {
-    const res = await callUnifiedChatProxy({
-      providerId,
-      baseUrl,
-      apiKey,
-      model: String(payload.model || PROVIDERS[providerId].defaultModel),
-      messages: Array.isArray(payload.messages) ? payload.messages : [],
-      stream: false,
-      mode: payload.mode || 'normal',
-      plugins: Array.isArray(payload.plugins) ? payload.plugins : undefined,
-      max_tokens: typeof payload.max_tokens === 'number' ? payload.max_tokens : undefined,
-      temperature: typeof payload.temperature === 'number' ? payload.temperature : undefined,
-    });
-    const parsed = await safeParseResponse(res);
-
-    if (!isValidRelayResponse(res, parsed)) {
-      return {
-        ok: false,
-        status: 502,
-        data: {
-          error: {
-            message:
-              'Endpoint backend /api/chat tidak mengembalikan respons JSON valid. Pastikan server backend atau serverless function aktif.',
-          },
-        },
-      };
-    }
-
-    return {
-      ok: res.ok,
-      status: res.status,
-      data:
-        parsed.data || {
-          error: { message: parsed.text?.slice(0, 400) || `HTTP ${res.status}` },
-        },
-    };
-  } catch (err: any) {
-    return {
-      ok: false,
-      status: 502,
-      data: {
-        error: {
-          message:
-            err?.message ||
-            'Gagal menghubungi endpoint proxy server (/api/chat). Pastikan server backend aktif.',
-        },
-      },
-    };
-  }
-};
-
-/**
- * Fetch available models from any of the 6 providers exclusively via internal `/api/proxy/models`.
- */
 export const fetchAvailableModels = async (
   providerId: ProviderId,
   config: ProviderConfig
@@ -560,7 +442,11 @@ export const fetchAvailableModels = async (
     }
 
     if (!res.ok) {
-      return { success: false, models: [], message: extractProviderErrorMessage(parsed.data, res.status) };
+      return {
+        success: false,
+        models: [],
+        message: extractProviderErrorMessage(parsed.data, res.status),
+      };
     }
 
     const models: string[] = Array.isArray(parsed.data?.models) ? parsed.data.models : [];
@@ -578,9 +464,6 @@ export const fetchAvailableModels = async (
   }
 };
 
-/**
- * Test connection & credentials for ALL 6 providers exclusively via internal `POST /api/chat`.
- */
 export const testProviderConnection = async (
   providerId: ProviderId,
   config: ProviderConfig
@@ -629,7 +512,7 @@ export const testProviderConnection = async (
       return {
         success: false,
         message:
-          'Endpoint backend /api/chat tidak mengembalikan respons JSON valid. Pastikan server backend atau serverless function aktif.',
+          'Endpoint backend /api/chat tidak mengembalikan respons JSON valid. Pastikan server backend aktif.',
       };
     }
 
@@ -654,7 +537,7 @@ export const testProviderConnection = async (
 
     return {
       success: true,
-      message: `Koneksi ke ${meta.name} berhasil melalui /api/chat! Model siap digunakan.`,
+      message: `Koneksi ke ${meta.name} berhasil! Model siap digunakan.`,
       model: data?.model || model,
     };
   } catch (err: any) {
@@ -663,11 +546,4 @@ export const testProviderConnection = async (
       message: extractProviderErrorMessage(err?.message ? { message: err.message } : err, err?.status),
     };
   }
-};
-
-export const testApiKey = async (
-  key: string
-): Promise<{ success: boolean; message: string; model?: string }> => {
-  const { providerId, config } = getActiveProviderConfig();
-  return testProviderConnection(providerId, { ...config, apiKey: key });
 };

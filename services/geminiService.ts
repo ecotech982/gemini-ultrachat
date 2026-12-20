@@ -1,15 +1,9 @@
 /**
  * Unified Multi-Provider AI Chat Service
- * Routes ALL 6 providers exclusively through internal backend proxy `POST /api/chat`:
- * 1. Google Gemini (server-side OpenAI-compatible endpoint & @google/genai Search Grounding)
- * 2. OpenRouter
- * 3. Sumopod
- * 4. NaraRouter
- * 5. Maia Router
- * 6. Custom Proxy (any OpenAI-compatible endpoint)
+ * Routes all 6 providers exclusively through internal backend proxy `POST /api/chat`.
  */
 
-import { ChatMode, ProviderId } from "../types";
+import { ChatMode, ProviderId } from '../types';
 import {
   getActiveProviderConfig,
   extractProviderErrorMessage,
@@ -18,13 +12,14 @@ import {
   refreshServerGeminiStatus,
   safeParseResponse,
   isValidRelayResponse,
-} from "./apiKeyStorage";
-import { PROVIDERS, normalizeBaseUrl } from "./providers";
+} from './apiKeyStorage';
+import { PROVIDERS, normalizeBaseUrl } from './providers';
+import { cleanAiResponseText } from './textFormatter';
 
 export class GeminiApiKeyMissingError extends Error {
-  constructor(message = "Konfigurasi API Provider belum diatur.") {
+  constructor(message = 'Konfigurasi API Provider belum diatur.') {
     super(message);
-    this.name = "GeminiApiKeyMissingError";
+    this.name = 'GeminiApiKeyMissingError';
   }
 }
 
@@ -40,22 +35,21 @@ export interface SendAiChatOptions {
   onChunk?: (delta: string, accumulated: string) => void;
 }
 
-const getSystemInstructionForMode = (mode: ChatMode, isGemini: boolean): string => {
-  const formattingGuide = isGemini
-    ? "Gunakan struktur paragraf yang rapi, jelas, dan spasi antar baris yang nyaman dibaca. Jika memberikan daftar, gunakan penomoran angka 1, 2, 3."
-    : "Gunakan struktur paragraf yang rapi, jelas, dan spasi antar baris yang nyaman dibaca. Gunakan format daftar bernomor (1, 2, 3) atau blok kode bila relevan.";
+const getSystemInstructionForMode = (mode: ChatMode): string => {
+  const formattingGuide =
+    'Gunakan bahasa Indonesia yang profesional, sopan, lugas, dan mudah dipahami sesuai konteks percakapan (atau ikuti bahasa prompt pengguna jika berbeda). ATURAN WAJIB FORMAT: Dilarang keras menggunakan simbol format AI atau Markdown apa pun seperti tanda pagar (#), bintang (*), tanda petik tunggal (\'), backtick (`), garis bawah (_), tilde (~), tanda kutip miring, panah (>), garis pemisah (---), simbol bullet (- atau •), maupun tanda kurung siku ([]) untuk memformat teks. Susun jawaban hanya dalam paragraf yang rapi dengan spasi antar baris yang jelas. Jika perlu membuat daftar poin, gunakan penomoran angka sederhana seperti 1., 2., 3. dan akhiri judul bagian dengan tanda titik dua (:).';
 
   switch (mode) {
     case 'thinking':
-      return `${formattingGuide} Anda adalah ahli logika dan analisis mendalam. Uraikan langkah penalaran secara sistematis, tajam, dan koheren sebelum menarik kesimpulan.`;
+      return `${formattingGuide} Peran Anda adalah analis strategis dan ahli logika profesional. Berikan penalaran mendalam yang sistematis, terstruktur, objektif, dan tajam sebelum menyampaikan kesimpulan yang jelas.`;
     case 'search':
-      return `${formattingGuide} Anda adalah asisten pencarian web yang akurat. Jawab prompt pengguna dengan informasi yang relevan dan faktual, serta WAJIB sertakan daftar link website referensi yang valid dalam format Markdown [Judul Website](https://...) yang berkaitan langsung dengan topik prompt pada bagian "Sumber Referensi:".`;
+      return `${formattingGuide} Peran Anda adalah asisten riset dan pencarian web profesional. Jawab berdasarkan informasi faktual dan terkini. Di bagian akhir jawaban, buat bagian bertajuk Sumber Referensi: lalu cantumkan tautan website resmi dalam format penomoran sederhana seperti 1. Nama Website: https://alamat-website tanpa tanda kurung siku atau simbol lainnya.`;
     case 'study':
-      return `${formattingGuide} Anda adalah tutor pendidikan yang sabar dan terstruktur. Jelaskan konsep dengan bahasa yang mudah dipahami, bertahap, beserta contoh konkret.`;
+      return `${formattingGuide} Peran Anda adalah pendidik dan tutor akademik profesional. Jelaskan konsep secara bertahap, runtut, sabar, dan komunikatif dengan contoh nyata yang mudah dipahami.`;
     case 'research':
-      return `${formattingGuide} Anda adalah peneliti senior. Susun laporan riset komprehensif yang mencakup ringkasan eksekutif, analisis multi-perspektif, dan kesimpulan terstruktur.`;
+      return `${formattingGuide} Peran Anda adalah peneliti senior profesional. Susun laporan terstruktur yang mencakup ringkasan eksekutif, analisis mendalam dari berbagai sudut pandang, implikasi utama, serta kesimpulan yang terukur.`;
     default:
-      return `${formattingGuide} Anda adalah asisten AI yang cerdas, responsif, dan ringkas.`;
+      return `${formattingGuide} Peran Anda adalah asisten AI profesional yang cerdas, responsif, jelas, dan langsung ke inti permasalahan.`;
   }
 };
 
@@ -109,14 +103,12 @@ const extractReferenceUrls = (
     });
   };
 
-  // 0. Server-resolved groundingUrls from /api/chat
   if (Array.isArray(data?.groundingUrls)) {
     for (const item of data.groundingUrls) {
       if (item?.uri) pushLink(item.uri, item.title);
     }
   }
 
-  // 1. OpenAI / OpenRouter message annotations (url_citation)
   const annotations = data?.choices?.[0]?.message?.annotations;
   if (Array.isArray(annotations)) {
     for (const ann of annotations) {
@@ -128,41 +120,25 @@ const extractReferenceUrls = (
     }
   }
 
-  // 2. Gateway / Perplexity citations array
   if (Array.isArray(data?.citations)) {
     for (const c of data.citations) {
-      if (typeof c === 'string') {
-        pushLink(c);
-      } else if (c && typeof c === 'object') {
-        pushLink(c.url || c.uri || c.link, c.title || c.name);
-      }
+      if (typeof c === 'string') pushLink(c);
+      else if (c && typeof c === 'object') pushLink(c.url || c.uri || c.link, c.title || c.name);
     }
   }
 
-  // 3. Generic sources / references / web_results arrays
   for (const field of ['sources', 'references', 'web_results']) {
     const arr = data?.[field];
     if (Array.isArray(arr)) {
       for (const item of arr) {
-        if (typeof item === 'string') {
-          pushLink(item);
-        } else if (item && typeof item === 'object') {
+        if (typeof item === 'string') pushLink(item);
+        else if (item && typeof item === 'object') {
           pushLink(item.url || item.uri || item.link, item.title || item.name);
         }
       }
     }
   }
 
-  // 4. Gemini groundingMetadata chunks if forwarded
-  const chunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks;
-  if (Array.isArray(chunks)) {
-    for (const c of chunks) {
-      if (c?.web?.uri) pushLink(c.web.uri, c.web.title);
-      else if (c?.retrievedContext?.uri) pushLink(c.retrievedContext.uri, c.retrievedContext.title);
-    }
-  }
-
-  // 5. Extract Markdown links & bare URLs from response text when in search mode or markdown links exist
   if (text) {
     const mdRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
     let match: RegExpExecArray | null;
@@ -180,9 +156,6 @@ const extractReferenceUrls = (
   return results.length > 0 ? results : undefined;
 };
 
-/**
- * Extract assistant text from unified OpenAI-compatible (and fallback Gemini/Anthropic) payloads.
- */
 const extractOpenAiCompatibleText = (data: any): string => {
   const choice = data?.choices?.[0];
   if (choice) {
@@ -196,12 +169,10 @@ const extractOpenAiCompatibleText = (data: any): string => {
           .map((part: any) => (typeof part === 'string' ? part : part?.text || ''))
           .join('');
       }
-
       const reasoning = msg.reasoning_content || msg.reasoning || '';
       if (mainText.trim()) return mainText;
       if (typeof reasoning === 'string' && reasoning.trim()) return reasoning;
     }
-
     if (typeof choice.text === 'string' && choice.text.trim()) {
       return choice.text;
     }
@@ -213,13 +184,6 @@ const extractOpenAiCompatibleText = (data: any): string => {
       .map((b: any) => b.text)
       .join('\n');
     if (text.trim()) return text;
-  }
-
-  const geminiCandidateText = data?.candidates?.[0]?.content?.parts
-    ?.map((p: any) => p?.text || '')
-    .join('');
-  if (geminiCandidateText && geminiCandidateText.trim()) {
-    return geminiCandidateText;
   }
 
   if (typeof data?.output_text === 'string' && data.output_text.trim()) {
@@ -237,9 +201,12 @@ const appendReferencesIntoAnswerText = (
   const missing = groundingUrls.filter((link) => !text.includes(link.uri));
   if (missing.length === 0) return text;
   const refLines = missing
-    .map((link, idx) => `${idx + 1}. [${link.title}](${link.uri})`)
+    .map((link, idx) => {
+      const cleanTitle = cleanAiResponseText(link.title || 'Sumber Referensi');
+      return `${idx + 1}. ${cleanTitle}: ${link.uri}`;
+    })
     .join('\n');
-  return `${text.trimEnd()}\n\n**Sumber Referensi:**\n${refLines}`;
+  return `${text.trimEnd()}\n\nSumber Referensi:\n${refLines}`;
 };
 
 const readSseStream = async (
@@ -290,7 +257,7 @@ const readSseStream = async (
 
       if (deltaContent) {
         accumulated += deltaContent;
-        onChunk?.(deltaContent, accumulated);
+        onChunk?.(deltaContent, cleanAiResponseText(accumulated));
       }
     } catch (err) {
       if (err instanceof Error && !err.message.includes('JSON')) {
@@ -317,10 +284,6 @@ const readSseStream = async (
   return { text: accumulated, modelUsed, annotations, citations };
 };
 
-/**
- * Send a chat message using whichever AI Provider (of the 6 supported providers)
- * is currently active in local Settings, routed exclusively through `POST /api/chat`.
- */
 export const sendAiChatMessage = async (
   prompt: string,
   mode: ChatMode,
@@ -359,8 +322,7 @@ export const sendAiChatMessage = async (
     );
   }
 
-  const isGemini = providerId === 'google_gemini';
-  const systemInstruction = getSystemInstructionForMode(mode, isGemini);
+  const systemInstruction = getSystemInstructionForMode(mode);
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
     { role: 'system', content: systemInstruction },
     ...history
@@ -372,7 +334,6 @@ export const sendAiChatMessage = async (
     { role: 'user', content: prompt },
   ];
 
-  // Keep search mode non-streaming so server returns structured groundingUrls cleanly
   const shouldStream = Boolean(options?.stream) && mode !== 'search';
   const plugins =
     mode === 'search' && providerId === 'openrouter'
@@ -397,7 +358,6 @@ export const sendAiChatMessage = async (
 
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
 
-  // Stream SSE directly via ReadableStream when server streams back
   if (res.ok && shouldStream && contentType.includes('text/event-stream') && res.body) {
     const streamed = await readSseStream(res, modelName, options?.onChunk);
     if (!streamed.text.trim()) {
@@ -411,7 +371,7 @@ export const sendAiChatMessage = async (
     };
     const groundingUrls = extractReferenceUrls(syntheticData, streamed.text, false);
     return {
-      text: streamed.text,
+      text: cleanAiResponseText(streamed.text),
       groundingUrls,
       providerId,
       modelUsed: streamed.modelUsed,
@@ -421,7 +381,7 @@ export const sendAiChatMessage = async (
   const parsed = await safeParseResponse(res);
   if (!isValidRelayResponse(res, parsed)) {
     throw new Error(
-      'Server proxy /api/chat tidak mengembalikan respons JSON valid. Pastikan server backend atau serverless function aktif.'
+      'Server proxy /api/chat tidak mengembalikan respons JSON valid. Pastikan server backend aktif.'
     );
   }
 
@@ -438,8 +398,9 @@ export const sendAiChatMessage = async (
   }
 
   const groundingUrls = extractReferenceUrls(data, rawText, mode === 'search');
+  const cleanedText = cleanAiResponseText(rawText);
   const text =
-    mode === 'search' ? appendReferencesIntoAnswerText(rawText, groundingUrls) : rawText;
+    mode === 'search' ? appendReferencesIntoAnswerText(cleanedText, groundingUrls) : cleanedText;
 
   return {
     text,
@@ -449,7 +410,4 @@ export const sendAiChatMessage = async (
   };
 };
 
-/**
- * Backward-compatible alias
- */
 export const getGeminiResponse = sendAiChatMessage;

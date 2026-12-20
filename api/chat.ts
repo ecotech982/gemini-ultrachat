@@ -1,4 +1,4 @@
-import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 
 export interface ChatRequestBody {
   provider?: string;
@@ -24,7 +24,7 @@ const DEFAULT_BASE_URLS: Record<string, string> = {
 };
 
 const DEFAULT_MODELS: Record<string, string> = {
-  google_gemini: 'gemini-2.5-flash',
+  google_gemini: 'gemini-helium',
   openrouter: 'google/gemini-2.5-flash',
   sumopod: 'gpt-4o-mini',
   nararouter: 'auto/bynara',
@@ -62,11 +62,11 @@ const normalizeBaseUrl = (rawUrl: string): string => {
   if (!/^https?:\/\//i.test(trimmed)) {
     trimmed = `https://${trimmed}`;
   }
-  // Normalize OpenRouter /api without /v1
+  // Auto-normalize OpenRouter /api paste without /v1
   if (/^https?:\/\/(eu\.)?openrouter\.ai\/api$/i.test(trimmed)) {
     trimmed = `${trimmed}/v1`;
   }
-  // Remove accidental duplicate slashes inside path (preserve protocol://)
+  // Collapse accidental duplicate slashes inside URL path (preserving protocol://)
   trimmed = trimmed.replace(/^(https?:\/\/[^/]+)(\/.*)$/, (_m, origin, p) => {
     return `${origin}${p.replace(/\/{2,}/g, '/')}`;
   });
@@ -90,7 +90,6 @@ const isPrivateOrLoopbackHost = (hostname: string): boolean => {
     return true;
   }
 
-  // IPv4 checks
   const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match) {
     const a = Number(ipv4Match[1]);
@@ -158,9 +157,7 @@ const normalizeGeminiOpenAiEndpoint = (baseUrl: string): string => {
 const normalizeRelayStatus = (status: number): number => {
   if (status >= 200 && status <= 499) return status;
   if (status === 500 || status === 502 || status === 503 || status === 504) return status;
-  if (status === 521 || status === 522 || status === 523 || status === 524 || status === 530) {
-    return 503;
-  }
+  if (status >= 520 && status <= 530) return 503;
   return 502;
 };
 
@@ -168,7 +165,6 @@ const buildUpstreamHeaders = (provider: string, apiKey: string): Record<string, 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
-    // Non-browser User-Agent avoids strict Cloudflare WAF blocks (e.g. Maia Router / NaraRouter)
     'User-Agent': provider === 'google_gemini' ? 'aistudio-build' : 'curl/8.7.1',
   };
 
@@ -178,7 +174,7 @@ const buildUpstreamHeaders = (provider: string, apiKey: string): Record<string, 
 
   if (provider === 'openrouter') {
     headers['HTTP-Referer'] = 'https://gemini-ultra-studio.local';
-    headers['X-Title'] = 'Gemini Ultra Studio';
+    headers['X-Title'] = 'Gemini Ultra Chat';
   }
 
   return headers;
@@ -229,12 +225,25 @@ const readBody = async (req: any): Promise<ChatRequestBody> => {
   return JSON.parse(raw) as ChatRequestBody;
 };
 
+const isExcludedReferenceUrl = (url: URL): boolean => {
+  const host = url.hostname.toLowerCase();
+  const path = url.pathname.toLowerCase();
+  if (host === 'example.com' || host.endsWith('.example.com')) return true;
+  if (
+    host === 'aistudio.google.com' &&
+    (path.includes('/rate-limit') || path.includes('/docs/rate-limits'))
+  ) {
+    return true;
+  }
+  return false;
+};
+
 const cleanExtractedUrl = (raw: string): string | null => {
   const trimmed = raw.trim().replace(/[),.;:!?\]}>'"]+$/, '');
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    if (parsed.hostname === 'example.com' || parsed.hostname.endsWith('.example.com')) return null;
+    if (isExcludedReferenceUrl(parsed)) return null;
     return parsed.toString();
   } catch {
     return null;
@@ -279,77 +288,6 @@ const resolveGroundingRedirect = async (uri: string): Promise<string> => {
   return uri;
 };
 
-const extractGeminiGroundingUrls = async (
-  candidate: any,
-  text: string
-): Promise<{ uri: string; title: string }[] | undefined> => {
-  const results: { uri: string; title: string }[] = [];
-  const seen = new Set<string>();
-
-  const push = (rawUri?: string, rawTitle?: string) => {
-    if (!rawUri) return;
-    const valid = cleanExtractedUrl(String(rawUri));
-    if (!valid || seen.has(valid)) return;
-    seen.add(valid);
-    let host = 'Referensi Terkait';
-    try {
-      host = new URL(valid).hostname.replace(/^www\./, '');
-    } catch {
-      // ignore
-    }
-    results.push({ uri: valid, title: (rawTitle || '').trim() || host });
-  };
-
-  const chunks = candidate?.groundingMetadata?.groundingChunks;
-  if (Array.isArray(chunks)) {
-    for (const c of chunks) {
-      if (c?.web?.uri) push(c.web.uri, c.web.title);
-      else if (c?.retrievedContext?.uri) push(c.retrievedContext.uri, c.retrievedContext.title);
-    }
-  }
-
-  const citationSources = candidate?.citationMetadata?.citationSources;
-  if (Array.isArray(citationSources)) {
-    for (const s of citationSources) {
-      if (s?.uri) push(s.uri, s.title);
-    }
-  }
-
-  if (text) {
-    const mdRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
-    let match: RegExpExecArray | null;
-    while ((match = mdRegex.exec(text)) !== null) push(match[2], match[1]);
-    const bareRegex = /(https?:\/\/[^\s<>()[\]"']+)/g;
-    while ((match = bareRegex.exec(text)) !== null) push(match[1]);
-  }
-
-  if (results.length === 0) return undefined;
-
-  const resolved = await Promise.all(
-    results.map(async (item) => {
-      const resolvedUri = await resolveGroundingRedirect(item.uri);
-      let title = item.title;
-      if (title.includes('vertexaisearch.cloud.google.com') || title === 'Referensi Terkait') {
-        try {
-          title = new URL(resolvedUri).hostname.replace(/^www\./, '');
-        } catch {
-          // keep
-        }
-      }
-      return { uri: resolvedUri, title };
-    })
-  );
-
-  const deduped: { uri: string; title: string }[] = [];
-  const finalSeen = new Set<string>();
-  for (const item of resolved) {
-    if (finalSeen.has(item.uri)) continue;
-    finalSeen.add(item.uri);
-    deduped.push(item);
-  }
-  return deduped.length > 0 ? deduped : undefined;
-};
-
 const extractMessageText = (content: string | Array<{ type?: string; text?: string }>): string => {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -374,7 +312,6 @@ const parseUpstreamBody = async (upstreamRes: globalThis.Response) => {
     }
   }
 
-  // Reassemble SSE payload when upstream streamed despite stream: false
   if (trimmed.includes('data:')) {
     let assembled = '';
     let lastModel = '';
@@ -421,9 +358,10 @@ const formatUpstreamError = (
   }
 
   const rawText = parsed.rawText || '';
-  const cfCode = Number(parsed.data?.error_code || 0) || (status >= 520 && status <= 530 ? status : 0);
+  const rootData = Array.isArray(parsed.data) ? parsed.data[0] : parsed.data;
+  const cfCode = Number(rootData?.error_code || 0) || (status >= 520 && status <= 530 ? status : 0);
   const isCfError =
-    Boolean(parsed.data?.cloudflare_error) ||
+    Boolean(rootData?.cloudflare_error) ||
     cfCode >= 520 ||
     /error code:\s*52\d|origin is unreachable|web server is down/i.test(rawText);
 
@@ -443,8 +381,7 @@ const formatUpstreamError = (
     };
   }
 
-  if (parsed.isJson && parsed.data) {
-    const rootData = Array.isArray(parsed.data) ? parsed.data[0] : parsed.data;
+  if (parsed.isJson && rootData) {
     const nestedErr = rootData?.error;
     const message =
       (typeof nestedErr === 'object' ? nestedErr?.message : typeof nestedErr === 'string' ? nestedErr : '') ||
@@ -511,7 +448,7 @@ const pipeStreamResponse = async (upstreamRes: globalThis.Response, res: any) =>
   }
 };
 
-const handleGeminiSearchWithSdk = async (params: {
+const handleGeminiSearchWithInteractions = async (params: {
   apiKey: string;
   baseUrl: string;
   model: string;
@@ -519,7 +456,7 @@ const handleGeminiSearchWithSdk = async (params: {
   res: any;
 }) => {
   const { apiKey, baseUrl, model, messages, res } = params;
-  const cleanModel = (model || 'gemini-2.5-flash').trim().replace(/^models\//, '');
+  const cleanModel = (model || 'gemini-helium').trim().replace(/^models\//, '');
   const cleanBase = normalizeBaseUrl(baseUrl).replace(/\/(v1beta|v1)(\/openai)?(\/models)?$/i, '');
   const isOfficialGoogle =
     !cleanBase ||
@@ -536,39 +473,109 @@ const handleGeminiSearchWithSdk = async (params: {
   const ai = new GoogleGenAI({ apiKey, httpOptions });
 
   const systemParts: string[] = [];
-  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  const inputSteps: any[] = [];
   for (const m of messages) {
     const text = extractMessageText(m.content).trim();
     if (!text) continue;
     if (m.role === 'system') {
       systemParts.push(text);
+    } else if (m.role === 'assistant') {
+      inputSteps.push({ type: 'model_output', content: [{ type: 'text', text }] });
     } else {
-      contents.push({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text }],
-      });
+      inputSteps.push({ type: 'user_input', content: [{ type: 'text', text }] });
     }
   }
 
   const systemInstruction = systemParts.join('\n\n') || undefined;
+  const input =
+    inputSteps.length === 1 && inputSteps[0].type === 'user_input'
+      ? inputSteps[0].content[0].text
+      : inputSteps;
+
+  const extractCitationsFromSteps = async (steps: any[] | undefined, rawText: string) => {
+    const results: Array<{ uri: string; title: string }> = [];
+    const seen = new Set<string>();
+    const push = (rawUri?: string, rawTitle?: string) => {
+      if (!rawUri) return;
+      const valid = cleanExtractedUrl(String(rawUri));
+      if (!valid || seen.has(valid)) return;
+      seen.add(valid);
+      let host = 'Referensi Terkait';
+      try {
+        host = new URL(valid).hostname.replace(/^www\./, '');
+      } catch {
+        // ignore
+      }
+      results.push({ uri: valid, title: (rawTitle || '').trim() || host });
+    };
+
+    for (const step of steps ?? []) {
+      if (step?.type === 'model_output') {
+        for (const block of step.content ?? []) {
+          if (block?.type === 'text') {
+            for (const ann of block.annotations ?? []) {
+              if (ann?.type === 'url_citation' && ann.url) {
+                push(ann.url, ann.title);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (rawText) {
+      const mdRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+      let match: RegExpExecArray | null;
+      while ((match = mdRegex.exec(rawText)) !== null) push(match[2], match[1]);
+      const bareRegex = /(https?:\/\/[^\s<>()[\]"']+)/g;
+      while ((match = bareRegex.exec(rawText)) !== null) push(match[1]);
+    }
+
+    if (results.length === 0) return undefined;
+
+    const resolved = await Promise.all(
+      results.map(async (item) => {
+        const resolvedUri = await resolveGroundingRedirect(item.uri);
+        let title = item.title;
+        if (title.includes('vertexaisearch.cloud.google.com') || title === 'Referensi Terkait') {
+          try {
+            title = new URL(resolvedUri).hostname.replace(/^www\./, '');
+          } catch {
+            // keep
+          }
+        }
+        return { uri: resolvedUri, title };
+      })
+    );
+
+    const deduped: Array<{ uri: string; title: string }> = [];
+    const finalSeen = new Set<string>();
+    for (const item of resolved) {
+      if (finalSeen.has(item.uri)) continue;
+      finalSeen.add(item.uri);
+      deduped.push(item);
+    }
+    return deduped.length > 0 ? deduped : undefined;
+  };
 
   const runOnce = async (useSearchTool: boolean) => {
-    const config: Record<string, unknown> = {};
-    if (systemInstruction) config.systemInstruction = systemInstruction;
-    if (useSearchTool) config.tools = [{ googleSearch: {} }];
+    const reqPayload: Record<string, any> = {
+      model: cleanModel,
+      input,
+      store: false,
+    };
+    if (systemInstruction) reqPayload.system_instruction = systemInstruction;
+    if (useSearchTool) reqPayload.tools = [{ type: 'google_search' }];
 
-    const response: GenerateContentResponse = await withTimeout(
-      ai.models.generateContent({
-        model: cleanModel,
-        contents: contents as any,
-        config: config as any,
-      }),
+    const interaction = await withTimeout(
+      ai.interactions.create(reqPayload as any),
       90000,
       'Permintaan ke Google Gemini melebihi batas waktu (90 detik).'
     );
 
-    const rawText = response.text || 'Maaf, model tidak mengembalikan teks jawaban.';
-    const groundingUrls = await extractGeminiGroundingUrls(response.candidates?.[0], rawText);
+    const rawText =
+      (interaction as any)?.output_text || 'Maaf, model tidak mengembalikan teks jawaban.';
+    const groundingUrls = await extractCitationsFromSteps((interaction as any)?.steps, rawText);
     return { rawText, groundingUrls };
   };
 
@@ -603,12 +610,24 @@ const handleGeminiSearchWithSdk = async (params: {
   } catch (err: any) {
     const rawStatus = typeof err?.status === 'number' ? err.status : 500;
     let message = String(err?.message || 'Gagal menghubungi layanan Google Gemini.');
-    if (message.trim().startsWith('{')) {
+    if (message.trim().startsWith('{') || message.trim().startsWith('[')) {
       try {
         const parsed = JSON.parse(message);
-        if (parsed?.error?.message) message = String(parsed.error.message);
+        const root = Array.isArray(parsed) ? parsed[0] : parsed;
+        if (root?.error?.message) message = String(root.error.message);
       } catch {
         // keep
+      }
+    }
+    if (message.includes('httpMeta') || rawStatus === 401) {
+      if (rawStatus === 401 || rawStatus === 400) {
+        message = 'API Key Google Gemini tidak valid atau belum aktif. Periksa kembali di Settings API.';
+      } else if (rawStatus === 403) {
+        message = 'Akses Google Gemini ditolak (403). Pastikan API Key memiliki izin aktif.';
+      } else if (rawStatus === 404) {
+        message = `Model "${cleanModel}" tidak ditemukan (404) pada Google Gemini. Gunakan "Muat Daftar Model" di Settings API.`;
+      } else if (rawStatus === 429) {
+        message = 'Batas kuota Google Gemini tercapai (429). Coba lagi beberapa saat atau ganti model/API key.';
       }
     }
     const status = normalizeRelayStatus(rawStatus);
@@ -718,8 +737,6 @@ export async function handleChatRequest(req: any, res: any): Promise<void> {
     return;
   }
 
-  // For Google Gemini search mode (non-streaming), use @google/genai SDK on the server
-  // so real Google Search grounding metadata & verified website URLs are returned.
   const isOfficialGoogleHost = normalizedBase.toLowerCase().includes('generativelanguage.googleapis.com');
   if (
     provider === 'google_gemini' &&
@@ -727,7 +744,7 @@ export async function handleChatRequest(req: any, res: any): Promise<void> {
     mode === 'search' &&
     !stream
   ) {
-    await handleGeminiSearchWithSdk({
+    await handleGeminiSearchWithInteractions({
       apiKey: effectiveApiKey,
       baseUrl: normalizedBase,
       model,
@@ -737,7 +754,6 @@ export async function handleChatRequest(req: any, res: any): Promise<void> {
     return;
   }
 
-  // Build standardized OpenAI-compatible target endpoint for all 6 providers
   const isGeminiProvider = provider === 'google_gemini';
   const targetUrl = isGeminiProvider
     ? normalizeGeminiOpenAiEndpoint(normalizedBase)
@@ -831,7 +847,6 @@ export async function handleChatRequest(req: any, res: any): Promise<void> {
       upstreamRes = retryRes;
     }
 
-    // Forward error responses cleanly with original HTTP status (normalized for Cloudflare 52x)
     if (!upstreamRes.ok) {
       const parsedErr = await parseUpstreamBody(upstreamRes);
       const formatted = formatUpstreamError(provider, activeUrl, upstreamRes.status, parsedErr);
@@ -839,7 +854,6 @@ export async function handleChatRequest(req: any, res: any): Promise<void> {
       return;
     }
 
-    // Forward SSE ReadableStream directly when streaming is requested and upstream streams
     const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
     if (stream && contentType.includes('text/event-stream')) {
       await pipeStreamResponse(upstreamRes, res);

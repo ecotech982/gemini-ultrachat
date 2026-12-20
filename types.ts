@@ -1,4 +1,3 @@
-
 export type ChatMode = 'normal' | 'thinking' | 'study' | 'search' | 'research';
 
 export type ProviderId =
@@ -9,10 +8,9 @@ export type ProviderId =
   | 'maiarouter'
   | 'custom_proxy';
 
-export interface ProviderConfig {
-  baseUrl: string;
-  model: string;
-  apiKey: string;
+export interface ProviderDocLink {
+  label: string;
+  url: string;
 }
 
 export interface ProviderMeta {
@@ -26,10 +24,15 @@ export interface ProviderMeta {
   apiKeyPlaceholder: string;
   baseUrlPlaceholder: string;
   modelPlaceholder: string;
-  docsUrl?: string;
-  docsLabel?: string;
+  docsLinks: ProviderDocLink[];
   requiresBaseUrl: boolean;
   apiStyle: 'gemini' | 'openai';
+}
+
+export interface ProviderConfig {
+  baseUrl: string;
+  model: string;
+  apiKey: string;
 }
 
 export interface ApiSettings {

@@ -16,20 +16,20 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     shortName: 'Gemini',
     description: 'API resmi Google AI Studio & Gemini SDK dengan dukungan Google Search grounding.',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com',
-    defaultModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-helium',
     suggestedModels: [
+      'gemini-helium',
+      'gemini-4-hydrogen',
+      'gemini-3.5-flash-lite',
       'gemini-2.5-flash',
       'gemini-2.5-pro',
-      'gemini-4-hydrogen',
-      'gemini-4-neon',
-      'gemini-3.1-pro-preview',
-      'gemini-3.5-flash-lite',
     ],
     apiKeyPlaceholder: 'AIzaSy...',
     baseUrlPlaceholder: 'https://generativelanguage.googleapis.com',
-    modelPlaceholder: 'gemini-2.5-flash',
-    docsUrl: 'https://aistudio.google.com/app/apikey',
-    docsLabel: 'Google AI Studio',
+    modelPlaceholder: 'gemini-helium',
+    docsLinks: [
+      { label: 'Google AI Studio API Key', url: 'https://aistudio.google.com/app/apikey' },
+    ],
     requiresBaseUrl: false,
     apiStyle: 'gemini',
   },
@@ -37,7 +37,7 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     id: 'openrouter',
     name: 'OpenRouter',
     shortName: 'OpenRouter',
-    description: 'Gateway terpadu untuk ratusan model AI (GPT, Claude, Gemini, DeepSeek, Llama).',
+    description: 'Gateway terpadu untuk ratusan model AI (Gemini, GPT, Claude, DeepSeek, Llama).',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
     defaultModel: 'google/gemini-2.5-flash',
     suggestedModels: [
@@ -51,8 +51,10 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     apiKeyPlaceholder: 'sk-or-v1-...',
     baseUrlPlaceholder: 'https://openrouter.ai/api/v1',
     modelPlaceholder: 'google/gemini-2.5-flash',
-    docsUrl: 'https://openrouter.ai/models',
-    docsLabel: 'OpenRouter API & Models',
+    docsLinks: [
+      { label: 'OpenRouter API', url: 'https://openrouter.ai/api' },
+      { label: 'Daftar Model', url: 'https://openrouter.ai/models' },
+    ],
     requiresBaseUrl: true,
     apiStyle: 'openai',
   },
@@ -74,8 +76,10 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     apiKeyPlaceholder: 'sk-...',
     baseUrlPlaceholder: 'https://ai.sumopod.com/v1',
     modelPlaceholder: 'gpt-4o-mini',
-    docsUrl: 'https://sumopod.com/dashboard/ai/quickstart',
-    docsLabel: 'Sumopod Quickstart & Models',
+    docsLinks: [
+      { label: 'Quickstart', url: 'https://sumopod.com/dashboard/ai/quickstart' },
+      { label: 'Daftar Model', url: 'https://sumopod.com/dashboard/ai/models' },
+    ],
     requiresBaseUrl: true,
     apiStyle: 'openai',
   },
@@ -96,8 +100,10 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     apiKeyPlaceholder: 'sk-nry-...',
     baseUrlPlaceholder: 'https://router.bynara.id/v1',
     modelPlaceholder: 'auto/bynara',
-    docsUrl: 'https://router.bynara.id/integrations',
-    docsLabel: 'NaraRouter Integrations & Models',
+    docsLinks: [
+      { label: 'Integrations', url: 'https://router.bynara.id/integrations' },
+      { label: 'Daftar Model', url: 'https://router.bynara.id/models' },
+    ],
     requiresBaseUrl: true,
     apiStyle: 'openai',
   },
@@ -118,8 +124,9 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     apiKeyPlaceholder: 'sk-...',
     baseUrlPlaceholder: 'https://api.maiarouter.ai/v1',
     modelPlaceholder: 'maia/gemini-2.5-flash',
-    docsUrl: 'https://maiarouter.ai',
-    docsLabel: 'Maia Router Portal',
+    docsLinks: [
+      { label: 'Maia Router Portal', url: 'https://maiarouter.ai' },
+    ],
     requiresBaseUrl: true,
     apiStyle: 'openai',
   },
@@ -127,7 +134,7 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     id: 'custom_proxy',
     name: 'Custom Proxy',
     shortName: 'Custom Proxy',
-    description: 'Hubungkan endpoint proxy OpenAI-compatible apa pun (LiteLLM, OneAPI, Ollama, CLIProxy).',
+    description: 'Hubungkan endpoint proxy OpenAI-compatible apa pun (LiteLLM, OneAPI, CLIProxy).',
     defaultBaseUrl: '',
     defaultModel: 'gpt-4o-mini',
     suggestedModels: [
@@ -140,6 +147,7 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
     apiKeyPlaceholder: 'sk-...',
     baseUrlPlaceholder: 'https://proxy-anda.com/v1',
     modelPlaceholder: 'gpt-4o-mini',
+    docsLinks: [],
     requiresBaseUrl: true,
     apiStyle: 'openai',
   },
@@ -166,62 +174,25 @@ export const createDefaultApiSettings = (): ApiSettings => ({
   },
 });
 
-/**
- * Normalize a user-entered Base URL cleanly.
- */
 export const normalizeBaseUrl = (rawUrl: string): string => {
-  let trimmed = (rawUrl || '').trim();
+  let trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
   if (!trimmed) return '';
 
-  // Remove trailing slashes
-  trimmed = trimmed.replace(/\/+$/, '');
-
-  // Prepend protocol if missing
   if (!/^https?:\/\//i.test(trimmed)) {
-    const isLocal =
-      trimmed.startsWith('localhost') ||
-      trimmed.startsWith('127.0.0.1') ||
-      trimmed.startsWith('192.168.') ||
-      trimmed.startsWith('10.') ||
-      trimmed.startsWith('0.0.0.0');
-    trimmed = `${isLocal ? 'http' : 'https'}://${trimmed}`;
+    trimmed = `https://${trimmed}`;
   }
 
-  // Normalize common OpenRouter /api paste without /v1
   if (/^https?:\/\/(eu\.)?openrouter\.ai\/api$/i.test(trimmed)) {
     trimmed = `${trimmed}/v1`;
   }
 
-  return trimmed;
+  trimmed = trimmed.replace(/^(https?:\/\/[^/]+)(\/.*)$/, (_m, origin, p) => {
+    return `${origin}${p.replace(/\/{2,}/g, '/')}`;
+  });
+
+  return trimmed.replace(/\/+$/, '');
 };
 
-/**
- * Determine whether a URL points to a local/private machine (which only browser can reach).
- */
-export const isLocalhostUrl = (url: string): boolean => {
-  if (!url) return false;
-  try {
-    const parsed = new URL(normalizeBaseUrl(url));
-    const host = parsed.hostname.toLowerCase();
-    return (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '0.0.0.0' ||
-      host === '::1' ||
-      host.startsWith('192.168.') ||
-      host.startsWith('10.') ||
-      host.endsWith('.local')
-    );
-  } catch {
-    return false;
-  }
-};
-
-/**
- * Determine if Google Gemini provider should use OpenAI-compatible mode.
- * For official generativelanguage.googleapis.com, only /openai or /chat/completions is OpenAI-compatible;
- * /v1 or /v1beta stays native Gemini REST/SDK.
- */
 export const isOpenAiCompatibleGeminiUrl = (baseUrl: string): boolean => {
   const normalized = normalizeBaseUrl(baseUrl).toLowerCase();
   if (!normalized) return false;
@@ -233,34 +204,4 @@ export const isOpenAiCompatibleGeminiUrl = (baseUrl: string): boolean => {
     normalized.endsWith('/v1') ||
     normalized.endsWith('/chat/completions')
   );
-};
-
-/**
- * Build OpenAI-compatible chat completions endpoint URL from a Base URL.
- */
-export const buildChatCompletionsUrl = (baseUrl: string): string => {
-  const normalized = normalizeBaseUrl(baseUrl);
-  if (!normalized) return '';
-  if (normalized.toLowerCase().endsWith('/chat/completions')) {
-    return normalized;
-  }
-  if (normalized.toLowerCase().endsWith('/models')) {
-    return normalized.replace(/\/models$/i, '/chat/completions');
-  }
-  return `${normalized}/chat/completions`;
-};
-
-/**
- * Build OpenAI-compatible models list endpoint URL from a Base URL.
- */
-export const buildModelsUrl = (baseUrl: string): string => {
-  const normalized = normalizeBaseUrl(baseUrl);
-  if (!normalized) return '';
-  if (normalized.toLowerCase().endsWith('/chat/completions')) {
-    return normalized.replace(/\/chat\/completions$/i, '/models');
-  }
-  if (normalized.toLowerCase().endsWith('/models')) {
-    return normalized;
-  }
-  return `${normalized}/models`;
 };

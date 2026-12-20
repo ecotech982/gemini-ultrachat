@@ -6,9 +6,8 @@ import {
   Copy, Check, FileText, Download, Terminal, Sparkles, Key
 } from 'lucide-react';
 import { exportMessageToDocx, formatMessageForCopy } from '../services/exportDocx';
+import { cleanAiResponseText } from '../services/textFormatter';
 import { BrandLogo } from './BrandLogo';
-
-import { PROVIDERS } from '../services/providers';
 
 interface MessageListProps {
   messages: Message[];
@@ -54,7 +53,7 @@ export const MessageList: React.FC<MessageListProps> = ({
   hasApiKey,
   apiKeySource,
   activeProviderName = 'Google Gemini',
-  activeModelName = 'gemini-2.5-flash'
+  activeModelName,
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedWithRefsId, setCopiedWithRefsId] = useState<string | null>(null);
@@ -106,202 +105,99 @@ export const MessageList: React.FC<MessageListProps> = ({
     }
   };
 
-  // Render markdown-like text content cleanly
-  const renderFormattedContent = (content: string, msgId: string) => {
-    // Check for code blocks
-    const codeBlockRegex = /```([a-zA-Z]*)\n([\s\S]*?)```/g;
-    const parts = [];
-    let lastIndex = 0;
-    let match;
-    let blockCount = 0;
+  const renderInlineWithLinks = (text: string): React.ReactNode => {
+    const tokenRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()[\]"']+)/g;
+    const nodes: React.ReactNode[] = [];
+    let lastIdx = 0;
+    let match: RegExpExecArray | null;
+    let keyIdx = 0;
 
-    while ((match = codeBlockRegex.exec(content)) !== null) {
-      // Push text before code block
-      if (match.index > lastIndex) {
-        parts.push({
-          type: 'text',
-          content: content.substring(lastIndex, match.index),
-          id: `${msgId}-text-${lastIndex}`
-        });
+    while ((match = tokenRegex.exec(text)) !== null) {
+      if (match.index > lastIdx) {
+        nodes.push(text.slice(lastIdx, match.index));
+      }
+      const rawUrl = match[2] || match[3] || '';
+      const label = match[1] || rawUrl;
+      let safeHref = '';
+      try {
+        const parsed = new URL(rawUrl.replace(/[),.;:!?]+$/, ''));
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          safeHref = parsed.toString();
+        }
+      } catch {
+        safeHref = '';
       }
 
-      parts.push({
-        type: 'code',
-        language: match[1] || 'plaintext',
-        code: match[2].trim(),
-        id: `${msgId}-code-${blockCount++}`
-      });
-
-      lastIndex = match.index + match[0].length;
+      if (safeHref) {
+        nodes.push(
+          <a
+            key={`lnk-${keyIdx++}`}
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-sky-400 hover:text-sky-300 underline decoration-sky-500/50 break-all"
+          >
+            {label}
+          </a>
+        );
+      } else {
+        nodes.push(match[0]);
+      }
+      lastIdx = match.index + match[0].length;
     }
 
-    if (lastIndex < content.length) {
-      parts.push({
-        type: 'text',
-        content: content.substring(lastIndex),
-        id: `${msgId}-text-${lastIndex}`
-      });
+    if (lastIdx < text.length) {
+      nodes.push(text.slice(lastIdx));
     }
+    return nodes.length > 0 ? nodes : text;
+  };
 
-    if (parts.length === 0) {
-      parts.push({ type: 'text', content, id: `${msgId}-plain` });
-    }
+  // Render clean professional text content without AI/Markdown symbols
+  const renderFormattedContent = (rawContent: string, msgId: string) => {
+    const content = cleanAiResponseText(rawContent);
+    const paragraphs = content.split(/\n\n+/);
 
     return (
-      <div className="space-y-4">
-        {parts.map((part) => {
-          if (part.type === 'code') {
-            const isCodeCopied = copiedCodeIndex === part.id;
+      <div key={msgId} className="space-y-3">
+        {paragraphs.map((para, pIdx) => {
+          const trimmed = para.trim();
+          if (!trimmed) return null;
+
+          // Numbered lists (1. Item / 1) Item)
+          if (/^\d+[\.\)]\s/.test(trimmed)) {
+            const items = trimmed.split('\n').filter((line) => line.trim());
             return (
-              <div key={part.id} className="rounded-xl border border-zinc-800 bg-black overflow-hidden my-3">
-                <div className="flex items-center justify-between px-3.5 py-1.5 bg-zinc-900 border-b border-zinc-800 text-[11px] font-mono text-zinc-400">
-                  <span className="uppercase text-zinc-400 font-semibold">{part.language}</span>
-                  <button
-                    onClick={() => handleCopyCode(part.code, part.id)}
-                    className="flex items-center gap-1.5 px-2 py-0.5 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white transition-colors"
-                  >
-                    {isCodeCopied ? (
-                      <>
-                        <Check size={12} className="text-white" />
-                        <span>Tersalin</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy size={12} />
-                        <span>Salin Kode</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-                <pre className="p-4 overflow-x-auto text-xs font-mono text-zinc-200 leading-relaxed custom-scrollbar">
-                  <code>{part.code}</code>
-                </pre>
-              </div>
+              <ol key={pIdx} className="space-y-1.5 my-2">
+                {items.map((item, iIdx) => {
+                  const numMatch = item.match(/^(\d+[\.\)])\s*(.*)$/);
+                  const numLabel = numMatch ? numMatch[1] : `${iIdx + 1}.`;
+                  const bodyText = numMatch ? numMatch[2] : item;
+                  return (
+                    <li key={iIdx} className="flex items-start gap-2.5 text-zinc-200 text-sm leading-relaxed">
+                      <span className="font-mono text-xs font-semibold text-zinc-400 shrink-0 mt-0.5">
+                        {numLabel}
+                      </span>
+                      <span className="min-w-0 break-words">{renderInlineWithLinks(bodyText)}</span>
+                    </li>
+                  );
+                })}
+              </ol>
             );
           }
 
-          // Format inline markdown links ([label](url)), bare URLs, bold (**text**), and inline code (`code`) safely
-          const renderLinkifiedSegment = (segment: string, keyPrefix: string) => {
-            const linkTokens = segment.split(/(\[[^\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()[\]"']+)/g);
-            return linkTokens.map((subTok, sIdx) => {
-              const mdMatch = subTok.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-              if (mdMatch) {
-                const cleanUrl = mdMatch[2].replace(/[),.;:!?\]}>'"]+$/, '');
-                return (
-                  <a
-                    key={`${keyPrefix}-${sIdx}`}
-                    href={cleanUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-sky-400 hover:text-sky-300 underline decoration-sky-400/50 underline-offset-2 inline-flex items-center gap-1 transition-colors break-words"
-                  >
-                    <span>{mdMatch[1]}</span>
-                    <ExternalLink size={11} className="inline shrink-0 opacity-80" />
-                  </a>
-                );
-              }
-              if (/^https?:\/\//i.test(subTok)) {
-                const cleanUrl = subTok.replace(/[),.;:!?\]}>'"]+$/, '');
-                const trailing = subTok.slice(cleanUrl.length);
-                return (
-                  <React.Fragment key={`${keyPrefix}-${sIdx}`}>
-                    <a
-                      href={cleanUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-sky-400 hover:text-sky-300 underline decoration-sky-400/50 underline-offset-2 inline-flex items-center gap-1 transition-colors break-all"
-                    >
-                      <span>{cleanUrl}</span>
-                      <ExternalLink size={11} className="inline shrink-0 opacity-80" />
-                    </a>
-                    {trailing}
-                  </React.Fragment>
-                );
-              }
-              return <React.Fragment key={`${keyPrefix}-${sIdx}`}>{subTok}</React.Fragment>;
-            });
-          };
+          // Section headings ending with colon
+          if (trimmed.endsWith(':') && trimmed.length < 80 && !trimmed.includes('\n')) {
+            return (
+              <h4 key={pIdx} className="text-white font-semibold text-sm tracking-tight pt-1">
+                {trimmed}
+              </h4>
+            );
+          }
 
-          const renderInlineText = (text: string) => {
-            const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-            return tokens.map((tok, tIdx) => {
-              if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-                return (
-                  <strong key={tIdx} className="font-semibold text-white">
-                    {renderLinkifiedSegment(tok.slice(2, -2), `b-${tIdx}`)}
-                  </strong>
-                );
-              }
-              if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
-                return (
-                  <code key={tIdx} className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-100 font-mono text-xs">
-                    {tok.slice(1, -1)}
-                  </code>
-                );
-              }
-              return <React.Fragment key={tIdx}>{renderLinkifiedSegment(tok, `t-${tIdx}`)}</React.Fragment>;
-            });
-          };
-
-          // Format paragraphs, bullet lists, and bold headings
-          const paragraphs = part.content.split('\n\n');
           return (
-            <div key={part.id} className="space-y-3">
-              {paragraphs.map((para, pIdx) => {
-                const trimmed = para.trim();
-                if (!trimmed) return null;
-
-                // Bullet lists
-                if (trimmed.includes('\n- ') || trimmed.startsWith('- ') || trimmed.startsWith('• ') || trimmed.startsWith('* ')) {
-                  const items = trimmed.split('\n').filter(line => line.trim());
-                  return (
-                    <ul key={pIdx} className="space-y-1.5 my-2">
-                      {items.map((item, iIdx) => {
-                        const cleanItem = item.replace(/^[-•*]\s+/, '');
-                        return (
-                          <li key={iIdx} className="flex items-start gap-2.5 text-zinc-300 text-sm leading-relaxed">
-                            <span className="w-1.5 h-1.5 rounded-full bg-white shrink-0 mt-2"></span>
-                            <span>{renderInlineText(cleanItem)}</span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  );
-                }
-
-                // Numbered lists
-                if (/^\d+[\.\)]\s/.test(trimmed)) {
-                  const items = trimmed.split('\n').filter(line => line.trim());
-                  return (
-                    <ol key={pIdx} className="space-y-1.5 my-2">
-                      {items.map((item, iIdx) => (
-                        <li key={iIdx} className="flex items-start gap-2.5 text-zinc-300 text-sm leading-relaxed">
-                          <span className="font-mono text-xs font-semibold text-zinc-400 shrink-0 mt-0.5 tabular-nums">
-                            {iIdx + 1}.
-                          </span>
-                          <span>{renderInlineText(item.replace(/^\d+[\.\)]\s+/, ''))}</span>
-                        </li>
-                      ))}
-                    </ol>
-                  );
-                }
-
-                // Check for heading-like text (e.g. ### or ## or ends with :)
-                if (/^#{1,4}\s+/.test(trimmed) || (trimmed.endsWith(':') && trimmed.length < 80)) {
-                  return (
-                    <h4 key={pIdx} className="text-white font-semibold text-sm tracking-tight pt-1">
-                      {renderInlineText(trimmed.replace(/^#{1,4}\s+/, ''))}
-                    </h4>
-                  );
-                }
-
-                return (
-                  <p key={pIdx} className="text-zinc-300 text-sm leading-relaxed whitespace-pre-line">
-                    {renderInlineText(trimmed)}
-                  </p>
-                );
-              })}
-            </div>
+            <p key={pIdx} className="text-zinc-200 text-sm leading-relaxed whitespace-pre-wrap break-words">
+              {renderInlineWithLinks(trimmed)}
+            </p>
           );
         })}
       </div>
@@ -318,16 +214,21 @@ export const MessageList: React.FC<MessageListProps> = ({
             <BrandLogo size="lg" showText={false} />
           </div>
 
+          <div className="inline-flex items-center gap-2 px-3 py-1 bg-zinc-900 border border-zinc-800 rounded-full text-zinc-300 text-[10px] font-mono uppercase tracking-widest mb-4">
+            <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse"></span>
+            <span>Architecture Engine Operational</span>
+          </div>
+
           <h1 className="text-3xl md:text-5xl font-extrabold text-white tracking-tight font-sans">
             GEMINI <span className="font-light text-zinc-400">ULTRA</span>
           </h1>
 
           <p className="text-zinc-400 text-sm md:text-base max-w-xl mx-auto mt-3 leading-relaxed">
-            Ruang kerja kecerdasan multi-provider dengan penalaran logis, pencarian web, dan ekspor dokumen Word profesional.
+            Ruang kerja kecerdasan terstruktur dengan penalaran logis, pencarian web tervalidasi, dan ekspor dokumen Word profesional.
           </p>
         </div>
 
-        {/* Multi-Provider & Custom API Configuration Banner */}
+        {/* Multi-Provider API Settings Banner */}
         {!hasApiKey ? (
           <div className="w-full mb-8 p-4 rounded-2xl bg-zinc-900/90 border border-zinc-700/90 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-xl">
             <div className="flex items-center gap-3.5">
@@ -335,43 +236,39 @@ export const MessageList: React.FC<MessageListProps> = ({
                 <Key size={18} />
               </div>
               <div>
-                <h4 className="text-sm font-semibold text-white">
-                  Atur Provider & Custom API ({activeProviderName})
-                </h4>
+                <div className="flex items-center gap-2">
+                  <h4 className="text-sm font-semibold text-white">Atur Provider & API Key</h4>
+                  <span className="px-2 py-0.5 rounded-md bg-amber-950/60 border border-amber-800 text-amber-300 text-[10px] font-mono uppercase">
+                    Perlu Pengaturan
+                  </span>
+                </div>
                 <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                  Mendukung OpenRouter, Sumopod, NaraRouter, Maia Router, Google Gemini, dan Custom Proxy dengan Base URL, Model AI Chat, dan API Key Anda sendiri.
+                  Hubungkan Google Gemini, OpenRouter, Sumopod, NaraRouter, Maia Router, atau Custom Proxy melalui menu Settings API.
                 </p>
               </div>
             </div>
 
             <button
               onClick={onOpenApiKeyModal}
-              className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold shrink-0 transition-all shadow-sm active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap"
+              className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold shrink-0 transition-all shadow-sm active:scale-95 flex items-center justify-center gap-2"
             >
               <Key size={14} />
               <span>Buka Settings API</span>
             </button>
           </div>
         ) : (
-          <div className="w-full mb-6 py-2.5 px-4 rounded-xl bg-zinc-900/50 border border-zinc-800/80 flex items-center justify-between gap-3 text-xs text-zinc-400">
-            <div className="flex items-center gap-2 min-w-0 truncate">
-              <span className="text-emerald-400 font-medium shrink-0">Aktif</span>
-              <span className="text-zinc-600">·</span>
-              <span className="text-zinc-200 font-medium truncate">{activeProviderName}</span>
-              <span className="text-zinc-600">·</span>
-              <span className="font-mono text-zinc-300 truncate">{activeModelName}</span>
-              {apiKeySource === 'env' && (
-                <>
-                  <span className="text-zinc-600">·</span>
-                  <span className="text-zinc-400 shrink-0">Env</span>
-                </>
-              )}
+          <div className="w-full mb-6 py-2 px-4 rounded-xl bg-zinc-900/40 border border-zinc-800/80 flex items-center justify-between gap-3 text-xs text-zinc-400">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className={`w-2 h-2 rounded-full shrink-0 ${apiKeySource === 'local' ? 'bg-emerald-400' : 'bg-amber-400'}`}></span>
+              <span className="text-zinc-300 truncate">
+                {activeProviderName}{activeModelName ? ` · ${activeModelName}` : ''} siap digunakan.
+              </span>
             </div>
             <button
               onClick={onOpenApiKeyModal}
-              className="text-zinc-300 hover:text-white underline decoration-dotted transition-colors whitespace-nowrap shrink-0"
+              className="text-zinc-400 hover:text-white underline decoration-dotted transition-colors shrink-0"
             >
-              Ganti Provider / Model
+              Ubah Settings
             </button>
           </div>
         )}
@@ -452,45 +349,6 @@ export const MessageList: React.FC<MessageListProps> = ({
       {messages.map((msg, index) => {
         const isUser = msg.role === 'user';
 
-        // Derive fallback reference website links from message text if mode is 'search' and groundingUrls wasn't populated
-        const referenceLinks: { uri: string; title: string }[] = (() => {
-          if (isUser) return [];
-          if (msg.groundingUrls && msg.groundingUrls.length > 0) {
-            return msg.groundingUrls;
-          }
-          if (msg.mode !== 'search') return [];
-          const found: { uri: string; title: string }[] = [];
-          const seen = new Set<string>();
-          const push = (rawUri: string, title?: string) => {
-            const clean = rawUri.trim().replace(/[),.;:!?\]}>'"]+$/, '');
-            try {
-              const u = new URL(clean);
-              if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
-              if (u.hostname === 'example.com' || u.hostname.endsWith('.example.com')) return;
-              const finalUri = u.toString();
-              if (seen.has(finalUri)) return;
-              seen.add(finalUri);
-              found.push({
-                uri: finalUri,
-                title: (title || '').trim() || u.hostname.replace(/^www\./, ''),
-              });
-            } catch {
-              // ignore invalid URL
-            }
-          };
-          const mdRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
-          let m: RegExpExecArray | null;
-          while ((m = mdRegex.exec(msg.content)) !== null) push(m[2], m[1]);
-          const bareRegex = /(https?:\/\/[^\s<>()[\]"']+)/g;
-          while ((m = bareRegex.exec(msg.content)) !== null) push(m[1]);
-          return found;
-        })();
-
-        const msgWithRefs: Message =
-          referenceLinks.length > 0 && (!msg.groundingUrls || msg.groundingUrls.length === 0)
-            ? { ...msg, groundingUrls: referenceLinks }
-            : msg;
-
         return (
           <div 
             key={msg.id} 
@@ -519,24 +377,19 @@ export const MessageList: React.FC<MessageListProps> = ({
             <div className={`flex flex-col gap-2 max-w-[88%] ${isUser ? 'items-end' : 'items-start'} min-w-0`}>
               {/* AI Header Strip */}
               {!isUser && (
-                <div className="flex items-center justify-between w-full mb-0.5 px-1 gap-2">
-                  <div className="flex items-center gap-2 min-w-0 text-[11px] text-zinc-400">
+                <div className="flex items-center justify-between w-full mb-0.5 px-1">
+                  <div className="flex items-center gap-2">
                     <ModeBadge mode={msg.mode} />
-                    <span className="font-mono text-[10px] tabular-nums shrink-0">
+                    <span className="font-mono text-[10px] text-zinc-400">
                       {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
-                    {msg.providerId && (
-                      <span className="hidden sm:inline font-mono text-[10px] text-zinc-500 truncate">
-                        · {PROVIDERS[msg.providerId]?.shortName || msg.providerId}{msg.modelUsed ? ` · ${msg.modelUsed}` : ''}
-                      </span>
-                    )}
                   </div>
 
                   {/* Header Action Tools */}
                   <div className="flex items-center gap-1.5">
                     {/* Copy Text Button */}
                     <button
-                      onClick={() => handleCopyText(msgWithRefs, false)}
+                      onClick={() => handleCopyText(msg, false)}
                       title="Salin isi teks jawaban"
                       className="flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 hover:border-zinc-700 text-zinc-300 hover:text-white text-xs transition-all active:scale-95"
                     >
@@ -554,9 +407,9 @@ export const MessageList: React.FC<MessageListProps> = ({
                     </button>
 
                     {/* Copy with references button */}
-                    {referenceLinks.length > 0 && (
+                    {msg.groundingUrls && msg.groundingUrls.length > 0 && (
                       <button
-                        onClick={() => handleCopyText(msgWithRefs, true)}
+                        onClick={() => handleCopyText(msg, true)}
                         title="Salin teks lengkap beserta URL referensi"
                         className="flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 hover:border-zinc-700 text-zinc-300 hover:text-white text-xs transition-all active:scale-95"
                       >
@@ -576,7 +429,7 @@ export const MessageList: React.FC<MessageListProps> = ({
 
                     {/* Export to Word .docx Button */}
                     <button
-                      onClick={() => handleExportDocx(msgWithRefs, index)}
+                      onClick={() => handleExportDocx(msg, index)}
                       disabled={exportingId === msg.id}
                       title="Unduh jawaban dan referensi ke file Word .docx"
                       className="flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 hover:border-zinc-600 text-white text-xs font-medium transition-all active:scale-95 disabled:opacity-50"
@@ -609,23 +462,15 @@ export const MessageList: React.FC<MessageListProps> = ({
                   <>
                     {renderFormattedContent(msg.content, msg.id)}
 
-                    {(msg.content.includes("Kunci API") ||
-                      msg.content.includes("API key") ||
-                      msg.content.includes("API Key") ||
-                      msg.content.includes("Base URL") ||
-                      msg.content.includes("Pengaturan API") ||
-                      msg.content.includes("(401)") ||
-                      msg.content.includes("(403)") ||
-                      msg.content.includes("(404)")) &&
-                      onOpenApiKeyModal && (
-                      <div className="mt-3.5 pt-3 border-t border-zinc-800/80 flex items-center justify-between gap-3">
+                    {(msg.content.includes("Kunci API") || msg.content.includes("API key") || msg.content.includes("API Key") || msg.content.includes("Base URL") || msg.content.includes("Model AI Chat")) && onOpenApiKeyModal && (
+                      <div className="mt-3.5 pt-3 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-3">
                         <span className="text-[11px] text-zinc-400">
-                          Perlu menyesuaikan Base URL, Model AI, atau API Key?
+                          Perlu memperbarui Base URL, Model, atau API Key?
                         </span>
                         <button
                           type="button"
                           onClick={onOpenApiKeyModal}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition-all shadow-sm active:scale-95 shrink-0 whitespace-nowrap"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition-all shadow-sm active:scale-95 shrink-0"
                         >
                           <Key size={13} strokeWidth={2.5} />
                           <span>Buka Settings API</span>
@@ -636,34 +481,26 @@ export const MessageList: React.FC<MessageListProps> = ({
                 )}
               </div>
 
-              {/* Verified Web Grounding / Website Reference Links */}
-              {!isUser && referenceLinks.length > 0 && (
+              {/* Verified Web Grounding Cards in Monochrome */}
+              {!isUser && msg.groundingUrls && msg.groundingUrls.length > 0 && (
                 <div className="w-full mt-2 animate-in fade-in duration-300">
                   <div className="flex items-center justify-between gap-2 mb-2 px-1 border-b border-zinc-800/80 pb-1.5">
                     <div className="flex items-center gap-1.5">
-                      <Globe size={13} className="text-sky-400" />
-                      <span className="text-[10px] font-mono font-semibold uppercase tracking-wider text-zinc-200">
-                        Link Website Referensi ({referenceLinks.length})
+                      <Globe size={13} className="text-zinc-400" />
+                      <span className="text-[10px] font-mono font-semibold uppercase tracking-wider text-zinc-300">
+                        Sumber Referensi Terverifikasi ({msg.groundingUrls.length})
                       </span>
                     </div>
                     <div className="px-2 py-0.5 bg-zinc-900 rounded border border-zinc-800 text-[9px] font-mono text-zinc-400">
-                      {msg.providerId === 'google_gemini' ? 'GOOGLE SEARCH' : 'PENCARIAN WEB'}
+                      GOOGLE GROUNDING
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {referenceLinks.map((link, idx) => {
+                    {msg.groundingUrls.map((link, idx) => {
                       let hostname = '';
-                      let displayUrl = link.uri;
                       try {
-                        const parsedUrl = new URL(link.uri);
-                        hostname = parsedUrl.hostname.replace(/^www\./, '');
-                        if (parsedUrl.hostname.includes('vertexaisearch.cloud.google.com')) {
-                          displayUrl = hostname;
-                        } else {
-                          const cleanPath = parsedUrl.pathname === '/' ? '' : parsedUrl.pathname;
-                          displayUrl = `${hostname}${cleanPath}`;
-                        }
+                        hostname = new URL(link.uri).hostname.replace('www.', '');
                       } catch {
                         hostname = 'web';
                       }
@@ -674,23 +511,22 @@ export const MessageList: React.FC<MessageListProps> = ({
                           href={link.uri}
                           target="_blank"
                           rel="noopener noreferrer"
-                          title={link.uri}
-                          className="flex items-start gap-2.5 p-3 bg-zinc-900/60 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/40 rounded-xl transition-all group relative overflow-hidden"
+                          className="flex items-start gap-2.5 p-3 bg-zinc-900/50 hover:bg-zinc-900 border border-zinc-800 hover:border-zinc-700 rounded-xl transition-all group relative overflow-hidden"
                         >
-                          <div className="w-7 h-7 rounded-lg bg-zinc-800 flex items-center justify-center shrink-0 group-hover:bg-sky-500/15 text-zinc-400 group-hover:text-sky-400 transition-colors">
+                          <div className="w-7 h-7 rounded-lg bg-zinc-800 flex items-center justify-center shrink-0 group-hover:bg-zinc-700 text-zinc-400 group-hover:text-white transition-colors">
                             <Globe size={14} />
                           </div>
 
-                          <div className="flex flex-col min-w-0 pr-5">
+                          <div className="flex flex-col min-w-0 pr-4">
                             <span className="text-xs font-medium text-zinc-200 truncate group-hover:text-white">
                               {link.title || hostname}
                             </span>
-                            <span className="text-[10px] font-mono text-sky-400/90 group-hover:text-sky-300 truncate mt-0.5">
-                              {displayUrl}
+                            <span className="text-[10px] font-mono text-zinc-400 truncate mt-0.5">
+                              {hostname}
                             </span>
                           </div>
 
-                          <ExternalLink size={12} className="absolute top-2.5 right-2.5 text-zinc-500 group-hover:text-sky-400 transition-colors" />
+                          <ExternalLink size={12} className="absolute top-2.5 right-2.5 text-zinc-400 group-hover:text-white transition-colors" />
                         </a>
                       );
                     })}
@@ -702,7 +538,7 @@ export const MessageList: React.FC<MessageListProps> = ({
               {!isUser && (
                 <div className="flex items-center gap-3 pt-0.5 px-1 text-zinc-400 text-xs">
                   <button
-                    onClick={() => handleExportDocx(msgWithRefs, index)}
+                    onClick={() => handleExportDocx(msg, index)}
                     className="text-[11px] font-mono text-zinc-400 hover:text-zinc-200 inline-flex items-center gap-1 transition-colors"
                   >
                     <Download size={11} /> Unduh Format Dokumen (.docx)
